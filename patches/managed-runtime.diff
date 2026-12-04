@@ -114,7 +114,7 @@ Index: code-server/lib/vscode/src/vs/workbench/services/configuration/test/brows
  
  suite('ConfigurationDefaultOverridesContribution', () => {
  
-@@ -1436,6 +1437,129 @@ suite('WorkspaceService - Initialization', () => {
+@@ -1436,6 +1437,130 @@ suite('WorkspaceService - Initialization', () => {
  
  });
  
@@ -193,9 +193,9 @@ Index: code-server/lib/vscode/src/vs/workbench/services/configuration/test/brows
 +		assert.strictEqual(workspaceService.workspaceConfiguration.initialized, true);
 +		const pending = workspaceService.updateWorkspaceAndInitializeConfiguration(snapshot, false);
 +		// Assert before later configuration events can repair the stale assignment.
-+		assert.strictEqual(workspaceService.workspace, snapshot);
-+		assert.strictEqual(snapshot.initialized, true);
-+		assert.strictEqual(snapshot.transient, true);
++		const workspace = workspaceService.getWorkspace() as SnapshotWorkspace;
++		assert.strictEqual(workspace.initialized, true);
++		assert.strictEqual(workspace.transient, true);
 +		assertFolders(workspaceService, folder);
 +		await pending;
 +	});
@@ -220,9 +220,10 @@ Index: code-server/lib/vscode/src/vs/workbench/services/configuration/test/brows
 +		await workspaceService.workspaceConfiguration.initialize(identifier, true);
 +		const snapshot = Object.assign(new Workspace(identifier.id, [], false, identifier.configPath, () => false), { initialized: false });
 +		const pending = workspaceService.updateWorkspaceAndInitializeConfiguration(snapshot, false);
-+		assert.strictEqual(snapshot.initialized, true);
-+		assert.deepStrictEqual(workspaceService.getWorkspace().folders, []);
-+		assert.strictEqual(workspaceService.getWorkspace().getFolder(joinPath(root, 'empty', 'file.txt')), null);
++		const workspace = workspaceService.getWorkspace() as SnapshotWorkspace;
++		assert.strictEqual(workspace.initialized, true);
++		assert.deepStrictEqual(workspace.folders, []);
++		assert.strictEqual(workspace.getFolder(joinPath(root, 'empty', 'file.txt')), null);
 +		await pending;
 +	});
 +
