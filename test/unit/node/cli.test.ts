@@ -272,6 +272,16 @@ describe("parser", () => {
     expect(() => parse(["--log", "invalid"])).toThrowError(/--log valid values: \[trace, debug, info, warn, error\]/)
   })
 
+  it("should parse cookie-max-age-seconds and reject non-positive values", () => {
+    expect(parse(["--cookie-max-age-seconds", "3600"])).toEqual({ "cookie-max-age-seconds": 3600 })
+    expect(() => parse(["--cookie-max-age-seconds", "0"])).toThrowError(
+      /--cookie-max-age-seconds must be a positive number/,
+    )
+    expect(() => parse(["--cookie-max-age-seconds=abc"])).toThrowError(
+      /--cookie-max-age-seconds must be a positive number/,
+    )
+  })
+
   it("should error if idle-timeout-seconds is too low", () => {
     expect(() => parse(["--idle-timeout-seconds=60"])).toThrowError(
       /--idle-timeout-seconds must be greater than 60 seconds/,
@@ -774,6 +784,42 @@ describe("cli", () => {
 
     args.port = 8081
     expect(await shouldOpenInExistingInstance(args, sessionSocket)).toStrictEqual(undefined)
+
+    server.close()
+    vscodeSockets.close()
+  })
+
+  it("should use existing if a window with no folder is also open", async () => {
+    const sessionSocket = path.join(tmpDirPath, "session-socket")
+    const server = await makeEditorSessionManagerServer(sessionSocket, new EditorSessionManager())
+
+    const client = new EditorSessionManagerClient(sessionSocket)
+    const socketPath = path.join(tmpDirPath, "socket")
+    await client.addSession({
+      entry: {
+        workspace: {
+          id: "aaa",
+          folders: [
+            {
+              uri: {
+                path: "/aaa",
+              },
+            },
+          ],
+        },
+        socketPath,
+      },
+    })
+    // Code sends no workspace for a window with no folder open.
+    await client.addSession({
+      entry: {
+        socketPath: path.join(tmpDirPath, "socket-no-folder"),
+      },
+    })
+    const vscodeSockets = listenOn(socketPath)
+
+    const args: UserProvidedArgs = { "reuse-window": true, _: ["/aaa/file"] }
+    await expect(shouldOpenInExistingInstance(args, sessionSocket)).resolves.toStrictEqual(socketPath)
 
     server.close()
     vscodeSockets.close()
