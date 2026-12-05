@@ -16,6 +16,20 @@ const tests = [
 for (const tc of tests) {
   const args = ["--disable-workspace-trust", "--extensions-dir", path.join(__dirname, "./extensions"), ...tc.args]
   describe(tc.name, args, {}, () => {
+    test("browser reload restores a newly active editor", async ({ codeServerPage }) => {
+      const { page } = codeServerPage
+      const fileName = "browser-reload-editor.txt"
+      await fs.writeFile(path.join(await codeServerPage.workspaceDir, fileName), "Browser reload marker\n")
+      await page.locator(".explorer-folders-view").getByText(fileName, { exact: true }).dblclick()
+      const activeFile = page.locator('.tab[aria-selected="true"]').filter({ hasText: fileName })
+      await expect(activeFile).toBeVisible()
+
+      // Reload immediately without waiting for the periodic flush or using the workbench command.
+      const response = await page.reload({ waitUntil: "domcontentloaded" })
+      expect(response?.ok()).toBe(true)
+      await expect(activeFile).toBeVisible({ timeout: 20_000 })
+    })
+
     test("workbench reload restores a newly active editor", async ({ codeServerPage }) => {
       const { page } = codeServerPage
       const fileName = "reload-editor.txt"
