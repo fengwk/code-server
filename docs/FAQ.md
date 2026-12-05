@@ -25,6 +25,7 @@ description: "Answers to all your FAQs: Learn how to expose code-server, use it 
 - [How do I access my Documents/Downloads/Desktop folders in code-server on macOS?](#how-do-i-access-my-documentsdownloadsdesktop-folders-in-code-server-on-macos)
 - [How do I direct server-side requests through a proxy?](#how-do-i-direct-server-side-requests-through-a-proxy)
 - [How do I debug issues with code-server?](#how-do-i-debug-issues-with-code-server)
+- [How do I reload without losing my active editor?](#how-do-i-reload-without-losing-my-active-editor)
 - [What is the healthz endpoint?](#what-is-the-healthz-endpoint)
 - [What is the heartbeat file?](#what-is-the-heartbeat-file)
 - [How do I change the reconnection grace time?](#how-do-i-change-the-reconnection-grace-time)
@@ -340,6 +341,13 @@ information from the following places:
 
 Additionally, collecting core dumps (you may need to enable them first) if
 code-server crashes can be helpful.
+
+## How do I reload without losing my active editor?
+
+Save your changes, then run **Developer: Reload Window** from the Command Palette.
+The workbench waits for editor layout state to be written before reloading. A
+browser refresh can leave before that write finishes. If that happens, reopen
+the saved file from the Explorer or **Quick Open**.
 
 ## What is the healthz endpoint?
 

@@ -16,6 +16,24 @@ const tests = [
 for (const tc of tests) {
   const args = ["--disable-workspace-trust", "--extensions-dir", path.join(__dirname, "./extensions"), ...tc.args]
   describe(tc.name, args, {}, () => {
+    test("workbench reload restores a newly active editor", async ({ codeServerPage }) => {
+      const { page } = codeServerPage
+      const fileName = "reload-editor.txt"
+      const dir = await codeServerPage.workspaceDir
+      await fs.writeFile(path.join(dir, fileName), "Editor reload marker\n")
+      await page.locator(".explorer-folders-view").getByText(fileName, { exact: true }).dblclick()
+      const activeFile = page.locator('.tab[aria-selected="true"]').filter({ hasText: fileName })
+      await expect(activeFile).toBeVisible()
+
+      // The workbench command awaits a state flush rather than relying on the asynchronous
+      // write during browser unload. Observe the navigation before asserting the active tab.
+      await page.keyboard.press("F1")
+      await page.locator(".quick-input-widget input").fill(">Developer: Reload Window")
+      const reload = page.getByText("Developer: Reload Window", { exact: true })
+      await Promise.all([page.waitForEvent("framenavigated", (frame) => frame === page.mainFrame()), reload.click()])
+      await expect(activeFile).toBeVisible()
+    })
+
     test("should store workbench state and secrets", async ({ codeServerPage }) => {
       // Create and open a file.
       const dir = await codeServerPage.workspaceDir
