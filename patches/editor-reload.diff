@@ -1,0 +1,144 @@
+diff --git a/lib/vscode/src/vs/workbench/browser/parts/editor/editorPart.ts b/lib/vscode/src/vs/workbench/browser/parts/editor/editorPart.ts
+index d0320a09..f44da869 100644
+--- a/lib/vscode/src/vs/workbench/browser/parts/editor/editorPart.ts
++++ b/lib/vscode/src/vs/workbench/browser/parts/editor/editorPart.ts
+@@ -18,7 +18,7 @@ import { IEditorGroupView, getEditorPartOptions, impactsEditorPartOptions, IEdit
+ import { EditorGroupView } from './editorGroupView.js';
+ import { IConfigurationService, IConfigurationChangeEvent } from '../../../../platform/configuration/common/configuration.js';
+ import { IDisposable, dispose, toDisposable, DisposableStore } from '../../../../base/common/lifecycle.js';
+-import { IStorageService, IStorageValueChangeEvent, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
++import { IStorageService, IStorageValueChangeEvent, StorageScope, StorageTarget, WillSaveStateReason } from '../../../../platform/storage/common/storage.js';
+ import { ISerializedEditorGroupModel, isSerializedEditorGroupModel } from '../../../common/editor/editorGroupModel.js';
+ import { EditorDropTarget } from './editorDropTarget.js';
+ import { Color } from '../../../../base/common/color.js';
+@@ -37,6 +37,9 @@ import { ServiceCollection } from '../../../../platform/instantiation/common/ser
+ import { EditorAreaFocusContext, EditorPartMaximizedEditorGroupContext, EditorPartMultipleEditorGroupsContext, EditorTabsVisibleContext, IsTopRightEditorGroupContext } from '../../../common/contextkeys.js';
+ import { mainWindow } from '../../../../base/browser/window.js';
+ import { getGroupTransferVeto } from './editorTransferVeto.js';
++import { isWeb } from '../../../../base/common/platform.js';
++import { IProductService } from '../../../../platform/product/common/productService.js';
++import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
+ 
+ /**
+  * The width (in pixels) of each visible editor card border when the
+@@ -53,6 +56,9 @@ export interface IEditorPartUIState {
+ 	readonly mostRecentActiveGroups: GroupIdentifier[];
+ }
+ 
++// Keep only the main editor layout in the tab's synchronous reload checkpoint.
++const MAX_RELOAD_LAYOUT_LENGTH = 256 * 1024;
++
+ interface IEditorPartMemento {
+ 	'editorpart.state'?: IEditorPartUIState;
+ 	'editorpart.centeredview'?: CenteredViewState;
+@@ -221,6 +227,14 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
+ 		this._partOptions = getEditorPartOptions(this.configurationService, this.themeService);
+ 
+ 		this.registerListeners();
++		if (isWeb && id === Parts.EDITOR_PART) {
++			// Component's earlier listener has already saved the current editor grid.
++			this._register(storageService.onWillSaveState(e => {
++				if (this.gridWidget && (e.reason === WillSaveStateReason.SHUTDOWN || mainWindow.document.visibilityState === 'hidden')) {
++					this.writeReloadLayout();
++				}
++			}));
++		}
+ 	}
+ 
+ 	private registerListeners(): void {
+@@ -1451,7 +1465,8 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
+ 	}
+ 
+ 	private doCreateGridControlWithPreviousState(): boolean {
+-		const state: IEditorPartUIState | undefined = this.loadState();
++		const reloadLayout = this.readReloadLayout();
++		const state = reloadLayout === null ? undefined : reloadLayout ?? this.loadState();
+ 		if (state?.serializedGrid) {
+ 			try {
+ 
+@@ -1650,6 +1665,54 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
+ 		super.saveState();
+ 	}
+ 
++	private reloadLayoutScope(): string {
++		return this.instantiationService.invokeFunction(accessor => {
++			const workspace = accessor.get(IWorkspaceContextService).getWorkspace().id;
++			const view = accessor.get(IProductService).studioManagedView;
++			return JSON.stringify([workspace, view?.viewId, view?.bindingEpoch]);
++		});
++	}
++
++	private get reloadLayoutKey(): string {
++		return `code-server.editor-reload.v1:${mainWindow.location.pathname}`;
++	}
++
++	private writeReloadLayout(): void {
++		try {
++			const storage = mainWindow.sessionStorage;
++			const key = this.reloadLayoutKey;
++			storage.removeItem(key);
++			const value = JSON.stringify({ scope: this.reloadLayoutScope(), state: this.loadState() ?? null });
++			if (value.length <= MAX_RELOAD_LAYOUT_LENGTH) {
++				storage.setItem(key, value);
++			}
++		} catch {
++			// Web Storage can be disabled or full. Keep the normal storage flush path.
++		}
++	}
++
++	private readReloadLayout(): IEditorPartUIState | null | undefined {
++		if (!isWeb || this.getId() !== Parts.EDITOR_PART) {
++			return undefined;
++		}
++		try {
++			const storage = mainWindow.sessionStorage;
++			const key = this.reloadLayoutKey;
++			const raw = storage.getItem(key);
++			storage.removeItem(key);
++			if (raw && raw.length <= MAX_RELOAD_LAYOUT_LENGTH &&
++				mainWindow.performance.getEntriesByType('navigation').some(entry => (entry as PerformanceNavigationTiming).type === 'reload')) {
++				const checkpoint = JSON.parse(raw);
++				if (checkpoint?.scope === this.reloadLayoutScope()) {
++					return checkpoint.state;
++				}
++			}
++		} catch {
++			// Invalid or unavailable checkpoints must not prevent workbench startup.
++		}
++		return undefined;
++	}
++
+ 	protected loadState(): IEditorPartUIState | undefined {
+ 		return this.workspaceMemento[EditorPart.EDITOR_PART_UI_STATE_STORAGE_KEY];
+ 	}
+diff --git a/lib/vscode/src/vs/workbench/services/lifecycle/browser/lifecycleService.ts b/lib/vscode/src/vs/workbench/services/lifecycle/browser/lifecycleService.ts
+index 5bacc9fa..92986771 100644
+--- a/lib/vscode/src/vs/workbench/services/lifecycle/browser/lifecycleService.ts
++++ b/lib/vscode/src/vs/workbench/services/lifecycle/browser/lifecycleService.ts
+@@ -37,12 +37,25 @@ export class BrowserLifecycleService extends AbstractLifecycleService {
+ 		// Listen to `beforeUnload` to support to veto
+ 		this.beforeUnloadListener = addDisposableListener(mainWindow, EventType.BEFORE_UNLOAD, (e: BeforeUnloadEvent) => this.onBeforeUnload(e));
+ 
++		this._register(addDisposableListener(mainWindow.document, 'visibilitychange', () => {
++			if (!this.didUnload && mainWindow.document.visibilityState === 'hidden') {
++				// Start normal persistence while the document can still run async work.
++				void this.storageService.flush();
++			}
++		}));
++
+ 		// Listen to `pagehide` to support orderly shutdown
+ 		// We explicitly do not listen to `unload` event
+ 		// which would disable certain browser caching.
+ 		// We currently do not handle the `persisted` property
+ 		// (https://github.com/microsoft/vscode/issues/136216)
+-		this.unloadListener = addDisposableListener(mainWindow, EventType.PAGE_HIDE, () => this.onUnload());
++		this.unloadListener = addDisposableListener(mainWindow, EventType.PAGE_HIDE, () => {
++			if (!this.didUnload) {
++				// beforeunload is not guaranteed, but state collectors can also run here.
++				void this.storageService.flush(WillSaveStateReason.SHUTDOWN);
++				this.onUnload();
++			}
++		});
+ 	}
+ 
+ 	private onBeforeUnload(event: BeforeUnloadEvent): void {
