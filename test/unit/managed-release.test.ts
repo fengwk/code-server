@@ -42,14 +42,15 @@ describe("managed release", () => {
       .readFileSync(path.join(root, "patches/series"), "utf8")
       .split("\n")
       .filter((line) => line.length > 0)
-    assert.equal(series.length, 34)
+    assert.equal(series.length, 35)
     assert.equal(new Set(series).size, series.length)
-    assert.deepEqual(series.slice(-5), [
+    assert.deepEqual(series.slice(-6), [
       "csp-hashes.diff",
       "managed-runtime.diff",
       "managed-views.diff",
       "managed-workbench.diff",
       "studio-native-actions.diff",
+      "editor-reload.diff",
     ])
     const patch = fs.readFileSync(path.join(root, "patches/managed-views.diff"), "utf8")
     for (const file of [
