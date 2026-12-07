@@ -88,19 +88,16 @@ for (const tc of tests) {
       await codeServerPage.page.keyboard.press("Enter")
       await expect(codeServerPage.page.getByText(`Info: set secret: ${secret}`)).toBeVisible()
 
-      // There should be a workspace storage directory.
+      // Extension hosts can allocate separate workspace directories while a
+      // previous host releases its lock. Check for the actual SQLite database.
       const userDir = path.join(dir, "User/workspaceStorage")
-      const dirs = await fs.readdir(userDir)
-      expect(dirs.length).toBe(1)
-
-      const storageFile = path.join(userDir, dirs[0], "state.vscdb")
-      if (tc.args.includes("--enable-remote-storage")) {
-        // The sqlite database should exist.
-        fs.stat(storageFile)
-      } else {
-        // But no sqlite database.
-        expect(() => fs.stat(storageFile)).rejects.toThrow("ENOENT")
-      }
+      const dirs = await fs.readdir(userDir, { withFileTypes: true })
+      const entries = await Promise.all(
+        dirs.filter((entry) => entry.isDirectory()).map((entry) => fs.readdir(path.join(userDir, entry.name))),
+      )
+      expect(entries.flat().filter((name) => name === "state.vscdb")).toHaveLength(
+        tc.args.includes("--enable-remote-storage") ? 1 : 0,
+      )
 
       // Reload using a command so it has a chance to flush storage.
       await codeServerPage.executeCommandViaMenus("Developer: Reload Window")
