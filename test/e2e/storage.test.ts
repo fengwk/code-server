@@ -1,5 +1,6 @@
 import { promises as fs } from "fs"
 import * as path from "path"
+import { Page } from "playwright"
 import { describe, test, expect } from "./baseFixture"
 
 const tests = [
@@ -12,6 +13,21 @@ const tests = [
     args: ["--enable-remote-storage"],
   },
 ]
+
+async function runCommand(page: Page, command: string): Promise<void> {
+  // This suite checks persistence, not menu focus. Use the Command Palette shortcut.
+  await page.keyboard.press("F1")
+  await page.locator(".quick-input-widget input").fill(`>${command}`)
+  await page.getByText(command, { exact: true }).click()
+}
+
+async function reloadWorkbench(page: Page): Promise<void> {
+  // The command flushes state; observe the new document before checking restoration.
+  await Promise.all([
+    page.waitForEvent("framenavigated", (frame) => frame === page.mainFrame()),
+    runCommand(page, "Developer: Reload Window"),
+  ])
+}
 
 for (const tc of tests) {
   const args = ["--disable-workspace-trust", "--extensions-dir", path.join(__dirname, "./extensions"), ...tc.args]
@@ -63,16 +79,12 @@ for (const tc of tests) {
       const activeFile = page.locator('.tab[aria-selected="true"]').filter({ hasText: fileName })
       await expect(activeFile).toBeVisible()
 
-      // The workbench command awaits a state flush rather than relying on the asynchronous
-      // write during browser unload. Observe the navigation before asserting the active tab.
-      await page.keyboard.press("F1")
-      await page.locator(".quick-input-widget input").fill(">Developer: Reload Window")
-      const reload = page.getByText("Developer: Reload Window", { exact: true })
-      await Promise.all([page.waitForEvent("framenavigated", (frame) => frame === page.mainFrame()), reload.click()])
+      await reloadWorkbench(page)
       await expect(activeFile).toBeVisible()
     })
 
     test("should store workbench state and secrets", async ({ codeServerPage }) => {
+      const { page } = codeServerPage
       // Create and open a file.
       const dir = await codeServerPage.workspaceDir
       const file = path.join(dir, "foo")
@@ -82,11 +94,13 @@ for (const tc of tests) {
       // Store a secret.
       const secret = "foo-bar-baz"
       await codeServerPage.waitForTestExtensionLoaded()
-      await codeServerPage.executeCommandViaMenus("code-server: Set test secret")
-      await codeServerPage.page.waitForSelector(".quick-input-widget:focus-within")
-      await codeServerPage.page.keyboard.type(secret)
-      await codeServerPage.page.keyboard.press("Enter")
-      await expect(codeServerPage.page.getByText(`Info: set secret: ${secret}`)).toBeVisible()
+      await runCommand(page, "code-server: Set test secret")
+      const quickInput = page.locator(".quick-input-widget")
+      await expect(quickInput.getByText(/^Secret to store\b/)).toBeVisible()
+      const input = quickInput.locator("input")
+      await input.fill(secret)
+      await input.press("Enter")
+      await expect(page.getByText(`Info: set secret: ${secret}`)).toBeVisible()
 
       // Extension hosts can allocate separate workspace directories while a
       // previous host releases its lock. Check for the actual SQLite database.
@@ -99,16 +113,15 @@ for (const tc of tests) {
         tc.args.includes("--enable-remote-storage") ? 1 : 0,
       )
 
-      // Reload using a command so it has a chance to flush storage.
-      await codeServerPage.executeCommandViaMenus("Developer: Reload Window")
+      await reloadWorkbench(page)
       await codeServerPage.waitForTestExtensionLoaded()
 
       // Should see the same file.
       await codeServerPage.waitForTab(file)
 
       // Should be able to retrieve the secret.
-      await codeServerPage.executeCommandViaMenus("code-server: Get test secret")
-      await expect(codeServerPage.page.getByText(`Info: get secret: ${secret}`)).toBeVisible()
+      await runCommand(page, "code-server: Get test secret")
+      await expect(page.getByText(`Info: get secret: ${secret}`)).toBeVisible()
     })
   })
 }
