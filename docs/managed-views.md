@@ -1,6 +1,6 @@
 # Managed views
 
-This fork (`4.146.0-kk.2` candidate) exposes isolated code-server views to
+This fork (`4.146.0-kk.3` candidate) exposes isolated code-server views to
 the KK Studio daemon. A view is a browser workbench bound to one workspace,
 binding epoch, extension host, terminal set and management connection.
 
@@ -130,7 +130,7 @@ nvm use
   CI=1 pnpm install --frozen-lockfile
 )
 CI=1 SKIP_SUBMODULE_DEPS=1 pnpm install --frozen-lockfile
-export VERSION=4.146.0-kk.2
+export VERSION=4.146.0-kk.3
 pnpm run build
 pnpm run build:vscode
 KEEP_MODULES=1 pnpm run release
@@ -171,7 +171,7 @@ push to `kk-studio` builds all five packages; publishing requires an explicit
 workflow dispatch with `publish=true` or a `v*-kk.*` tag. The candidate tag is:
 
 ```text
-v4.146.0-kk.2
+v4.146.0-kk.3
 ```
 
 To validate without releasing, dispatch the workflow with `publish=false`.
@@ -184,11 +184,11 @@ each target uploads its archive, checksum, and source metadata.
 Expected assets per target:
 
 ```text
-code-server-4.146.0-kk.2-linux-amd64.tar.gz
-code-server-4.146.0-kk.2-linux-arm64.tar.gz
-code-server-4.146.0-kk.2-windows-amd64.tar.gz
-code-server-4.146.0-kk.2-macos-amd64.tar.gz
-code-server-4.146.0-kk.2-macos-arm64.tar.gz
+code-server-4.146.0-kk.3-linux-amd64.tar.gz
+code-server-4.146.0-kk.3-linux-arm64.tar.gz
+code-server-4.146.0-kk.3-windows-amd64.tar.gz
+code-server-4.146.0-kk.3-macos-amd64.tar.gz
+code-server-4.146.0-kk.3-macos-arm64.tar.gz
 ```
 
 Each archive has a `.sha256` file and a `-source.json` file. The publish job
