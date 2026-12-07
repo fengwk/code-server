@@ -1,7 +1,7 @@
 import { promises as fs } from "fs"
 import * as http from "http"
 import { createProxyServer } from "http-proxy"
-import { AddressInfo } from "net"
+import { AddressInfo, Socket } from "net"
 import * as path from "path"
 import { Browser, BrowserContext, Page } from "playwright"
 import { expect, test } from "./baseFixture"
@@ -224,6 +224,11 @@ test.describe("managed views", () => {
           socket.destroy()
         }
       })
+      const sockets = new Set<Socket>()
+      server.on("connection", (socket) => {
+        sockets.add(socket)
+        socket.once("close", () => sockets.delete(socket))
+      })
       proxy.on("error", (_error, _req, res) => res.destroy())
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
       const host = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`
@@ -290,8 +295,14 @@ test.describe("managed views", () => {
         } else {
           await expect(restored).toHaveCount(0)
         }
+        // Let the runtime reap the replacement's extension host before the fixture stops code-server.
+        expect((await close(address, VIEW_A, epoch)).body.state).toBe("CLOSED")
       } finally {
         await page.close()
+        // Node's HTTP server does not close upgraded connections on shutdown.
+        for (const socket of sockets) {
+          socket.destroy()
+        }
         await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())))
       }
     })
