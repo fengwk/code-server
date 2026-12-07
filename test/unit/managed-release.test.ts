@@ -70,6 +70,11 @@ describe("managed release", () => {
     }
   })
 
+  it("keeps the workspace transient flag getter-only in the patch series", () => {
+    const patch = fs.readFileSync(path.join(root, "patches/managed-runtime.diff"), "utf8")
+    assert.doesNotMatch(patch, /^\+\s*set transient\(/m)
+  })
+
   // The server option must be declared and typed before server.main can route
   // managed shared storage to the environment service.
   it("passes managed shared storage through the typed server contract", () => {
@@ -179,9 +184,9 @@ describe("managed release", () => {
     assert.ok(workflow.includes("assert.equal(stats.pending, 0)"))
   })
 
-  // The real-child regression runs on every native build; Linux also exercises
-  // both browser suites against that build's release, without retries.
-  it("gates all native builds on managed-view node tests and Linux on both browser suites", () => {
+  // The real-child regression runs on every native build; Linux AMD64 also
+  // exercises the managed and storage browser suites against its release.
+  it("gates native builds on managed-view node tests and Linux AMD64 on browser smoke tests", () => {
     const parsed = yaml.load(workflow) as {
       jobs: {
         package: {
@@ -234,6 +239,7 @@ describe("managed release", () => {
       "0",
       "e2e/managed-workspaces.test.ts",
       "e2e/managed-views.test.ts",
+      "e2e/storage.test.ts",
     ])
   })
 

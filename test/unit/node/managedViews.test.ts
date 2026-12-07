@@ -224,9 +224,9 @@ describe("managed view lifecycle", () => {
   test("register is idempotent for the same binding and rejects rollback", async () => {
     const first = await manager.register(VIEW_A, "2", workspaceA, runtime)
     const second = await manager.register(VIEW_A, "2", workspaceA, runtime)
-    expect(manager.openWorkspacePath(VIEW_A, "2")).toBe(workspaceA)
-    expect(manager.openWorkspacePath(VIEW_A, "1")).toBeUndefined()
-    expect(manager.openWorkspacePath(VIEW_B, "2")).toBeUndefined()
+    expect(manager.openBinding(VIEW_A, "2")).toEqual({ workspacePath: workspaceA, previousBindingEpoch: undefined })
+    expect(manager.openBinding(VIEW_A, "1")).toBeUndefined()
+    expect(manager.openBinding(VIEW_B, "2")).toBeUndefined()
     expect(first.state).toBe("OPEN")
     expect(second.state).toBe("OPEN")
     expect(runtime.registrations).toEqual([`${VIEW_A}:2`])
@@ -252,6 +252,7 @@ describe("managed view lifecycle", () => {
     expect(runtime.rebinds).toEqual([`${VIEW_A}:1->2`])
     expect(manager.isOpen(VIEW_A, "1")).toBe(false)
     expect(manager.isOpen(VIEW_A, "2")).toBe(true)
+    expect(manager.openBinding(VIEW_A, "2")?.previousBindingEpoch).toBe("1")
     await expect(manager.inspect(VIEW_A, "1", runtime)).rejects.toMatchObject({ code: "VIEW_EPOCH_MISMATCH" })
   })
 
@@ -272,6 +273,32 @@ describe("managed view lifecycle", () => {
     expect(retried.bindingEpoch).toBe("2")
     expect(manager.isOpen(VIEW_A, "2")).toBe(true)
     expect(runtime.rebinds).toEqual([`${VIEW_A}:1->2`, `${VIEW_A}:1->2`])
+  })
+
+  test("a failed rebind does not advance the previous binding epoch", async () => {
+    await manager.register(VIEW_A, "1", workspaceA, runtime)
+    await manager.register(VIEW_A, "2", workspaceA, runtime)
+    runtime.failRebind = true
+    await expect(manager.register(VIEW_A, "3", workspaceA, runtime)).rejects.toMatchObject({
+      code: "REBIND_CLEANUP_FAILED",
+    })
+    // Failed bindings cannot be routed, so inspect only the retained registry record.
+    expect(manager["active"].get(VIEW_A)).toMatchObject({
+      state: "CLEANUP_FAILED",
+      bindingEpoch: "2",
+      previousBindingEpoch: "1",
+    })
+    runtime.failRebind = false
+    await manager.register(VIEW_A, "3", workspaceA, runtime)
+    expect(manager.openBinding(VIEW_A, "3")?.previousBindingEpoch).toBe("2")
+  })
+
+  test("registering again after close starts without a previous binding epoch", async () => {
+    await manager.register(VIEW_A, "1", workspaceA, runtime)
+    await manager.register(VIEW_A, "2", workspaceA, runtime)
+    expect((await manager.close(VIEW_A, "2", "discard", runtime)).state).toBe("CLOSED")
+    await manager.register(VIEW_A, "3", workspaceA, runtime)
+    expect(manager.openBinding(VIEW_A, "3")).toEqual({ workspacePath: workspaceA, previousBindingEpoch: undefined })
   })
 
   test("a local rebind cleanup failure can be retried after the resource exits", async () => {

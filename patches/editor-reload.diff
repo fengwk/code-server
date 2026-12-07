@@ -2,6 +2,13 @@ diff --git a/lib/vscode/src/vs/workbench/browser/parts/editor/editorPart.ts b/li
 index d0320a09..f44da869 100644
 --- a/lib/vscode/src/vs/workbench/browser/parts/editor/editorPart.ts
 +++ b/lib/vscode/src/vs/workbench/browser/parts/editor/editorPart.ts
+@@ -6,5 +6,5 @@
+ import { IThemeService } from '../../../../platform/theme/common/themeService.js';
+ import { Part } from '../../part.js';
+-import { Dimension, $, EventHelper, addDisposableGenericMouseDownListener, getWindow, isAncestorOfActiveElement, getActiveElement, isHTMLElement, computeScreenAwareSize } from '../../../../base/browser/dom.js';
++import { Dimension, $, EventHelper, addDisposableGenericMouseDownListener, getWindow, isAncestorOfActiveElement, getActiveElement, isHTMLElement, computeScreenAwareSize, addDisposableListener } from '../../../../base/browser/dom.js';
+ import { Event, Emitter, Relay, PauseableEmitter } from '../../../../base/common/event.js';
+ import { contrastBorder, editorBackground } from '../../../../platform/theme/common/colorRegistry.js';
 @@ -18,7 +18,7 @@ import { IEditorGroupView, getEditorPartOptions, impactsEditorPartOptions, IEdit
  import { EditorGroupView } from './editorGroupView.js';
  import { IConfigurationService, IConfigurationChangeEvent } from '../../../../platform/configuration/common/configuration.js';
@@ -31,7 +38,7 @@ index d0320a09..f44da869 100644
  interface IEditorPartMemento {
  	'editorpart.state'?: IEditorPartUIState;
  	'editorpart.centeredview'?: CenteredViewState;
-@@ -221,6 +227,14 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
+@@ -221,6 +227,19 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
  		this._partOptions = getEditorPartOptions(this.configurationService, this.themeService);
  
  		this.registerListeners();
@@ -42,11 +49,16 @@ index d0320a09..f44da869 100644
 +					this.writeReloadLayout();
 +				}
 +			}));
++			this._register(addDisposableListener(mainWindow.document, 'visibilitychange', () => {
++				if (mainWindow.document.visibilityState === 'visible') {
++					this.clearReloadLayout();
++				}
++			}));
 +		}
  	}
  
  	private registerListeners(): void {
-@@ -1451,7 +1465,8 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
+@@ -1451,7 +1470,8 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
  	}
  
  	private doCreateGridControlWithPreviousState(): boolean {
@@ -56,20 +68,27 @@ index d0320a09..f44da869 100644
  		if (state?.serializedGrid) {
  			try {
  
-@@ -1650,6 +1665,54 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
+@@ -1650,6 +1670,73 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
  		super.saveState();
  	}
  
-+	private reloadLayoutScope(): string {
-+		return this.instantiationService.invokeFunction(accessor => {
-+			const workspace = accessor.get(IWorkspaceContextService).getWorkspace().id;
-+			const view = accessor.get(IProductService).studioManagedView;
-+			return JSON.stringify([workspace, view?.viewId, view?.bindingEpoch]);
-+		});
++	private get reloadLayoutIdentity() {
++		return this.instantiationService.invokeFunction(accessor => ({
++			workspaceId: accessor.get(IWorkspaceContextService).getWorkspace().id,
++			view: accessor.get(IProductService).studioManagedView,
++		}));
 +	}
 +
 +	private get reloadLayoutKey(): string {
 +		return `code-server.editor-reload.v1:${mainWindow.location.pathname}`;
++	}
++
++	private clearReloadLayout(): void {
++		try {
++			mainWindow.sessionStorage.removeItem(this.reloadLayoutKey);
++		} catch {
++			// Web Storage can be disabled.
++		}
 +	}
 +
 +	private writeReloadLayout(): void {
@@ -77,7 +96,9 @@ index d0320a09..f44da869 100644
 +			const storage = mainWindow.sessionStorage;
 +			const key = this.reloadLayoutKey;
 +			storage.removeItem(key);
-+			const value = JSON.stringify({ scope: this.reloadLayoutScope(), state: this.loadState() ?? null });
++			const { workspaceId, view } = this.reloadLayoutIdentity;
++			const scope = { workspaceId, viewId: view?.viewId, bindingEpoch: view?.bindingEpoch };
++			const value = JSON.stringify({ scope, state: this.loadState() ?? null });
 +			if (value.length <= MAX_RELOAD_LAYOUT_LENGTH) {
 +				storage.setItem(key, value);
 +			}
@@ -95,12 +116,22 @@ index d0320a09..f44da869 100644
 +			const key = this.reloadLayoutKey;
 +			const raw = storage.getItem(key);
 +			storage.removeItem(key);
-+			if (raw && raw.length <= MAX_RELOAD_LAYOUT_LENGTH &&
-+				mainWindow.performance.getEntriesByType('navigation').some(entry => (entry as PerformanceNavigationTiming).type === 'reload')) {
-+				const checkpoint = JSON.parse(raw);
-+				if (checkpoint?.scope === this.reloadLayoutScope()) {
-+					return checkpoint.state;
-+				}
++			if (!raw || raw.length > MAX_RELOAD_LAYOUT_LENGTH) {
++				return undefined;
++			}
++			const { workspaceId, view } = this.reloadLayoutIdentity;
++			const checkpoint = JSON.parse(raw);
++			if (checkpoint?.scope?.workspaceId !== workspaceId || checkpoint.scope.viewId !== view?.viewId) {
++				return undefined;
++			}
++			// Studio refresh recreates its iframe with a normal navigation. The binding
++			// identifies its predecessor; standalone views still require a reload.
++			const epoch = checkpoint.scope.bindingEpoch;
++			const matches = view
++				? epoch === view.bindingEpoch || (view.previousBindingEpoch !== undefined && epoch === view.previousBindingEpoch)
++				: mainWindow.performance.getEntriesByType('navigation').some(entry => (entry as PerformanceNavigationTiming).type === 'reload');
++			if (matches) {
++				return checkpoint.state;
 +			}
 +		} catch {
 +			// Invalid or unavailable checkpoints must not prevent workbench startup.

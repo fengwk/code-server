@@ -6,7 +6,7 @@ index 931ac9af..3e97df58 100644
  	readonly codeServerVersion?: string
  	readonly rootEndpoint?: string
  	readonly updateEndpoint?: string
-+	readonly studioManagedView?: { readonly viewId: string; readonly bindingEpoch: string };
++	readonly studioManagedView?: { readonly viewId: string; readonly bindingEpoch: string; readonly previousBindingEpoch?: string };
  	readonly logoutEndpoint?: string
  	readonly proxyEndpointTemplate?: string
  	readonly serviceWorker?: {
@@ -76,7 +76,7 @@ index e481e9af..5956cd77 100644
 +				return serveError(req, res, 400, 'Missing managed workspace binding.');
 +			}
 +
-+			studioManagedView = { viewId, bindingEpoch };
++			studioManagedView = { viewId, bindingEpoch, previousBindingEpoch: getFirstHeader('x-kk-previous-binding-epoch') };
 +			const file = URI.file(Buffer.from(encodedPath, 'base64url').toString('utf8'));
 +			managedWorkspaceUri = URI.from({
 +				scheme: Schemas.vscodeRemote,

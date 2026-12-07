@@ -1,5 +1,7 @@
 import { promises as fs } from "fs"
 import * as http from "http"
+import { createProxyServer } from "http-proxy"
+import { AddressInfo } from "net"
 import * as path from "path"
 import { Browser, BrowserContext, Page } from "playwright"
 import { expect, test } from "./baseFixture"
@@ -183,6 +185,117 @@ test.describe("managed views", () => {
       await waitForPidExit(pid)
     }
   })
+
+  for (const rebind of [true, false]) {
+    test(`iframe navigation ${rebind ? "restores the previous binding's layout" : "rejects a closed binding's layout"}`, async ({
+      codeServer,
+      page,
+    }) => {
+      const address = await codeServer.address()
+      const root = await codeServer.workspaceDir
+      const workspace = path.join(root, "reload.code-workspace")
+      const file = "managed-reload-editor.txt"
+      await fs.writeFile(workspace, JSON.stringify({ folders: [{ path: root }] }))
+      await fs.writeFile(path.join(root, file), "Managed reload marker\n")
+      await register(address, VIEW_A, "1", workspace)
+
+      // Like the Studio/Daemon gateway, keep the browser path stable and rewrite
+      // HTTP and WebSocket traffic to the currently registered epoch.
+      let epoch = "1"
+      const viewPath = `/ide/environment/${VIEW_A}/`
+      const checkpointKey = `code-server.editor-reload.v1:${viewPath}`
+      const proxy = createProxyServer({ target: address, ws: true })
+      const server = http.createServer((req, res) => {
+        if (req.url === "/") {
+          res.writeHead(200, { "Content-Type": "text/html" })
+          res.end("<body></body>")
+        } else if (req.url?.startsWith(viewPath)) {
+          req.url = `/__kk/ide/view/${VIEW_A}/${epoch}/${req.url.slice(viewPath.length)}`
+          proxy.web(req, res)
+        } else {
+          res.writeHead(404).end()
+        }
+      })
+      server.on("upgrade", (req, socket, head) => {
+        if (req.url?.startsWith(viewPath)) {
+          req.url = `/__kk/ide/view/${VIEW_A}/${epoch}/${req.url.slice(viewPath.length)}`
+          proxy.ws(req, socket, head)
+        } else {
+          socket.destroy()
+        }
+      })
+      proxy.on("error", (_error, _req, res) => res.destroy())
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+      const host = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`
+
+      try {
+        // Take the real in-memory fallback for workspace IndexedDB, simulating
+        // unavailable async persistence without touching the checkpoint or memento.
+        await page.addInitScript((viewPath) => {
+          if (location.pathname !== viewPath) {
+            return
+          }
+          const open = IDBFactory.prototype.open
+          IDBFactory.prototype.open = function (name, version) {
+            if (name.startsWith("vscode-web-state-db-") && !name.startsWith("vscode-web-state-db-global")) {
+              throw new DOMException("Workspace IndexedDB unavailable", "SecurityError")
+            }
+            return open.call(this, name, version)
+          }
+        }, viewPath)
+        const mount = async () => {
+          await page.evaluate((src) => {
+            const iframe = document.createElement("iframe")
+            iframe.style.cssText = "width: 100%; height: 95vh"
+            iframe.src = src
+            document.body.append(iframe)
+          }, viewPath)
+          const workbench = page.frameLocator("iframe")
+          await expect(workbench.locator(".monaco-workbench")).toBeVisible({ timeout: 120000 })
+          await expect(workbench.locator(".explorer-folders-view").getByText(file, { exact: true })).toBeVisible({
+            timeout: 120000,
+          })
+          return workbench
+        }
+
+        await page.goto(host)
+        const initial = await mount()
+        await initial.locator(".explorer-folders-view").getByText(file, { exact: true }).dblclick()
+        const activeTab = initial.locator('.tab[aria-selected="true"]').filter({ hasText: file })
+        await expect(activeTab).toBeVisible()
+        // Remove the old document before closing its transport; pagehide writes
+        // the checkpoint to the session storage shared with the parent.
+        await page.locator("iframe").evaluate((iframe) => iframe.remove())
+        const readCheckpoint = () => page.evaluate((key) => sessionStorage.getItem(key), checkpointKey)
+        await expect.poll(readCheckpoint).not.toBeNull()
+
+        if (!rebind) {
+          expect((await close(address, VIEW_A, "1")).body.state).toBe("CLOSED")
+          // A client must not be able to supply the missing predecessor on a fresh registration.
+          await page.setExtraHTTPHeaders({ "x-kk-previous-binding-epoch": "1" })
+        }
+        await register(address, VIEW_A, "2", workspace)
+        epoch = "2"
+        await page.reload()
+        const replacement = await mount()
+        expect(
+          await replacement.locator("body").evaluate(() => {
+            return (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming).type
+          }),
+        ).toBe("navigate")
+        await expect.poll(readCheckpoint).toBeNull()
+        const restored = replacement.locator('.tab[aria-selected="true"]').filter({ hasText: file })
+        if (rebind) {
+          await expect(restored).toBeVisible()
+        } else {
+          await expect(restored).toHaveCount(0)
+        }
+      } finally {
+        await page.close()
+        await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())))
+      }
+    })
+  }
 
   // Exercise the candidate Workbench in an iframe; Studio owns the effects of these messages.
   test("native actions use the registered workspace and message the embedding tab", async ({ codeServer, page }) => {

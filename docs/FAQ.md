@@ -345,11 +345,12 @@ code-server crashes can be helpful.
 ## How do I reload without losing my active editor?
 
 Refreshing the current browser tab restores the editor layout for the same
-workspace when browser session storage is available. This does not save file
-edits. If the browser blocks storage or the checkpoint does not fit, save your
-changes and use **Developer: Reload Window** from the Command Palette to wait
-for the normal workbench state write. You can also reopen a saved file from the
-Explorer or **Quick Open**.
+workspace when browser session storage is available. In KK Studio, the layout
+can also follow the same view across a top-level refresh that rebinds it. This
+does not save file edits. If the browser blocks storage or the checkpoint does
+not fit, save your changes and use **Developer: Reload Window** from the Command
+Palette to wait for the normal workbench state write. You can also reopen a
+saved file from the Explorer or **Quick Open**.
 
 ## What is the healthz endpoint?
 

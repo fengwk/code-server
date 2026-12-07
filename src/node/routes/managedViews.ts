@@ -197,8 +197,8 @@ export function createViewRouters(manager: ManagedViewManager): ManagedViewRoute
         return
       }
       const params = managedViewParams(req)
-      const workspacePath = manager.openWorkspacePath(params.viewId, params.bindingEpoch)
-      if (workspacePath === undefined) {
+      const binding = manager.openBinding(params.viewId, params.bindingEpoch)
+      if (binding === undefined) {
         const state = manager.hasView(params.viewId) ? "VIEW_EPOCH_MISMATCH" : "VIEW_NOT_FOUND"
         throw new ManagedViewError(410, state, "view is not open for this binding epoch")
       }
@@ -206,7 +206,10 @@ export function createViewRouters(manager: ManagedViewManager): ManagedViewRoute
         throw new ManagedViewError(410, "VIEW_CLOSING", "view is closing")
       }
       applyManagedViewHeaders(req, params)
-      req.headers["x-kk-workspace-path"] = Buffer.from(workspacePath, "utf8").toString("base64url")
+      req.headers["x-kk-workspace-path"] = Buffer.from(binding.workspacePath, "utf8").toString("base64url")
+      if (binding.previousBindingEpoch !== undefined) {
+        req.headers["x-kk-previous-binding-epoch"] = binding.previousBindingEpoch
+      }
       next()
     } catch (error) {
       if (error instanceof ManagedViewError) {

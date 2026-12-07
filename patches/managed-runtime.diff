@@ -78,21 +78,6 @@ Index: code-server/lib/vscode/build/gulpfile.reh.ts
  				compileExtensionMediaBuildTask,
  				writeISODate('out-build'),
  				minified ? esbuildBundleMinTask : esbuildBundleTask,
-Index: code-server/lib/vscode/src/vs/platform/workspace/common/workspace.ts
-===================================================================
---- code-server.orig/lib/vscode/src/vs/platform/workspace/common/workspace.ts
-+++ code-server/lib/vscode/src/vs/platform/workspace/common/workspace.ts
-@@ -378,6 +378,10 @@ export class Workspace implements IWorkspace {
- 		return this._transient;
- 	}
- 
-+	set transient(transient: boolean) {
-+		this._transient = transient;
-+	}
-+
- 	get configuration(): URI | null {
- 		return this._configuration;
- 	}
 Index: code-server/lib/vscode/src/vs/workbench/services/configuration/test/browser/configurationService.test.ts
 ===================================================================
 --- code-server.orig/lib/vscode/src/vs/workbench/services/configuration/test/browser/configurationService.test.ts

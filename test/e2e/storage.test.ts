@@ -30,6 +30,30 @@ for (const tc of tests) {
       await expect(activeFile).toBeVisible({ timeout: 20_000 })
     })
 
+    test("clears the editor checkpoint when the document becomes visible again", async ({ codeServerPage }) => {
+      const { page } = codeServerPage
+      await expect(page.locator(".monaco-workbench")).toBeVisible()
+      const checkpoint = await page.evaluate(() => {
+        // Drive the browser lifecycle event directly: a headless tab manager
+        // need not change document visibility when another tab is activated.
+        const key = `code-server.editor-reload.v1:${location.pathname}`
+        const setVisibility = (state: DocumentVisibilityState) => {
+          Object.defineProperty(document, "visibilityState", { configurable: true, value: state })
+          document.dispatchEvent(new Event("visibilitychange"))
+        }
+        try {
+          setVisibility("hidden")
+          const hidden = sessionStorage.getItem(key)
+          setVisibility("visible")
+          return { hidden, visible: sessionStorage.getItem(key) }
+        } finally {
+          Reflect.deleteProperty(document, "visibilityState")
+        }
+      })
+      expect(checkpoint.hidden).not.toBeNull()
+      expect(checkpoint.visible).toBeNull()
+    })
+
     test("workbench reload restores a newly active editor", async ({ codeServerPage }) => {
       const { page } = codeServerPage
       const fileName = "reload-editor.txt"

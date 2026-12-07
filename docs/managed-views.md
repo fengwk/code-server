@@ -16,8 +16,10 @@ A view is addressed internally as:
 string up to `Long.MAX_VALUE`. The view router authenticates the normal
 code-server session, checks that the exact view/epoch is `OPEN`, and then adds
 the server-verified `x-kk-view-id` and `x-kk-binding-epoch` headers before
-delegating to VS Code. Browser-supplied `x-kk-*` identity headers are stripped
-from every request and WebSocket upgrade, including management requests.
+delegating to VS Code. For a rebound view it also passes
+`x-kk-previous-binding-epoch` from the registry. Browser-supplied `x-kk-*`
+identity headers are stripped from every request and WebSocket upgrade,
+including management requests.
 
 An old epoch is rejected with HTTP 410. A view cannot be reached through
 another view's URL, and its browser session/WebSocket scope does not authorize a
@@ -28,6 +30,18 @@ different view.
 The server passes the registered workspace file to the Workbench; a managed view ignores `folder`, `workspace`, `ew`, and `payload` from the browser URL. Studio can register an empty workspace (`folders: []`) without selecting a directory. Workspace menus cannot replace that binding, but the Daemon bridge can still update workspace folders through the VS Code extension API. This is not a filesystem sandbox.
 
 Open Folder uses the VS Code picker and sends the remote URI path to Studio as-is. New Window asks Studio for another tab, and Close This Workspace (including the File menu's Close Workspace action) asks Studio to close the current tab through its normal close flow. The fixed `kk-studio.ide.native-action` message carries the view ID and binding epoch, and the directory only for Open Folder. Delivery is to the same-origin parent; a top-level managed Workbench does not open another browser tab as a fallback. Open File stays in the current editor. Standalone code-server keeps its usual commands and navigation.
+
+## Editor layout after refresh
+
+A managed Workbench keeps a synchronous editor layout checkpoint in the tab's
+session storage when the document is hidden or is shutting down. Returning to
+visibility clears it. When Studio refreshes the top-level page, it rebinds the
+view and creates a new iframe at the same external path. The new Workbench
+consumes the checkpoint once and uses it only if the workspace and view match
+and the epoch is the current or immediately preceding binding. A fresh
+registration, including one after close, has no preceding epoch. Standalone
+code-server uses this checkpoint only on a browser reload. This checkpoint
+restores editor layout, not unsaved edits.
 
 ## Management API
 
@@ -122,7 +136,9 @@ pnpm run build:vscode
 KEEP_MODULES=1 pnpm run release
 ./test/node_modules/.bin/playwright install chromium
 CODE_SERVER_TEST_ENTRY="$PWD/release" pnpm run test:e2e \
-  --project Chromium --retries 0 e2e/managed-workspaces.test.ts e2e/managed-views.test.ts
+  --project Chromium --retries 0 e2e/managed-workspaces.test.ts e2e/managed-views.test.ts e2e/storage.test.ts
+node --experimental-strip-types --test test/unit/managed-release.test.ts
+pnpm run test:unit --coverage=false --runInBand test/unit/node/managedViews.test.ts
 ```
 
 The embedded tracker and the extension-host and terminal races are covered by the
@@ -140,7 +156,13 @@ and exercise isolated managed views. The managed-view test creates a terminal in
 each view, rebinds one view to a higher epoch, verifies the old extension host
 exited while its terminal stayed alive, verifies the other view is unaffected,
 and closes both with PID exit evidence. It also checks normal-close dirty
-rejection, the service-worker scope, and a close-during-terminal-start race. The native-action case exercises the candidate Workbench in a same-origin iframe with a registered empty workspace, verifies that URL parameters do not replace it, and checks the three messages without a Studio or Daemon deployment.
+rejection, the service-worker scope, and a close-during-terminal-start race.
+The native-action case embeds the Workbench in a same-origin iframe, verifies
+that URL parameters do not replace its registered workspace, and checks all
+three messages. The iframe navigation cases exercise checkpoint recovery across
+a rebind and rejection after close and fresh registration. The storage suite
+checks both browser and remote storage, including checkpoint invalidation when a
+hidden document becomes visible.
 
 ## Release entry
 
@@ -155,9 +177,9 @@ v4.146.0-kk.2
 To validate without releasing, dispatch the workflow with `publish=false`.
 Check all five native builds, including the managed-view node suite, native
 module loading, and Copilot exclusion. Both Linux targets must pass the workspace
-snapshot browser suite, and Linux AMD64 must pass the managed workspace and view
-smoke tests against its packaged build. Confirm that each target uploads its
-archive, checksum, and source metadata.
+snapshot browser suite, and Linux AMD64 must pass the managed workspace,
+managed view, and storage smoke tests against its packaged build. Confirm that
+each target uploads its archive, checksum, and source metadata.
 
 Expected assets per target:
 

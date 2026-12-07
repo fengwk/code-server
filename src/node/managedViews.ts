@@ -155,6 +155,7 @@ interface TrackedResource {
 interface ActiveView {
   viewId: string
   bindingEpoch: string
+  previousBindingEpoch?: string
   workspacePath: string
   state: ManagedViewState
   createdAt: string
@@ -373,12 +374,18 @@ export class ManagedViewManager {
   }
 
   isOpen(viewId: string, bindingEpoch: string): boolean {
-    return this.openWorkspacePath(viewId, bindingEpoch) !== undefined
+    return this.openBinding(viewId, bindingEpoch) !== undefined
   }
 
-  openWorkspacePath(viewId: string, bindingEpoch: string): string | undefined {
+  openBinding(
+    viewId: string,
+    bindingEpoch: string,
+  ): Pick<ActiveView, "workspacePath" | "previousBindingEpoch"> | undefined {
     const view = this.active.get(viewId)
-    return view?.state === "OPEN" && view.bindingEpoch === bindingEpoch ? view.workspacePath : undefined
+    if (view?.state === "OPEN" && view.bindingEpoch === bindingEpoch) {
+      return { workspacePath: view.workspacePath, previousBindingEpoch: view.previousBindingEpoch }
+    }
+    return undefined
   }
 
   hasView(viewId: string): boolean {
@@ -543,6 +550,7 @@ export class ManagedViewManager {
       throw new ManagedViewError(500, "REBIND_CLEANUP_FAILED", failures.join("; ") || "runtime did not complete rebind")
     }
 
+    view.previousBindingEpoch = view.bindingEpoch
     view.bindingEpoch = bindingEpoch
     view.state = "OPEN"
     view.failures = []
