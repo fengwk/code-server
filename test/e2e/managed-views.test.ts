@@ -309,110 +309,125 @@ test.describe("managed views", () => {
   }
 
   // Exercise the candidate Workbench in an iframe; Studio owns the effects of these messages.
-  test("native actions use the registered workspace and message the embedding tab", async ({ codeServer, page }) => {
-    const address = await codeServer.address()
-    const root = await codeServer.workspaceDir
-    const directory = path.join(root, "selected%2F目录")
-    await fs.mkdir(directory)
-    const workspace = path.join(root, "registered%2F空.code-workspace")
-    const otherWorkspace = path.join(root, "other.code-workspace")
-    const emptyWorkspace = JSON.stringify({ folders: [] })
-    await fs.writeFile(workspace, emptyWorkspace)
-    await fs.writeFile(otherWorkspace, JSON.stringify({ folders: [{ path: directory }] }))
-    await register(address, VIEW_A, "1", workspace)
+  for (const rebind of [false, true]) {
+    const title = rebind
+      ? "native actions expose only public fields after a rebind"
+      : "native actions use the registered workspace and message the embedding tab"
+    test(title, async ({ codeServer, page }) => {
+      const address = await codeServer.address()
+      const root = await codeServer.workspaceDir
+      const directory = path.join(root, "selected%2F目录")
+      await fs.mkdir(directory)
+      const workspace = path.join(root, "registered%2F空.code-workspace")
+      const otherWorkspace = path.join(root, "other.code-workspace")
+      const emptyWorkspace = JSON.stringify({ folders: [] })
+      await fs.writeFile(workspace, emptyWorkspace)
+      await fs.writeFile(otherWorkspace, JSON.stringify({ folders: [{ path: directory }] }))
+      await register(address, VIEW_A, "1", workspace)
 
-    const query = new URLSearchParams({
-      folder: directory,
-      workspace: otherWorkspace,
-      ew: "true",
-      payload: JSON.stringify([["openFile", otherWorkspace]]),
-    })
-    const viewUrl = `${address}/__kk/ide/view/${VIEW_A}/1/?${query}`
-    const hostUrl = `${address}/native-actions-fixture`
-    await page.route(hostUrl, (route) =>
-      route.fulfill({ contentType: "text/html", body: '<iframe style="width: 100%; height: 95vh"></iframe>' }),
-    )
-    await page.goto(hostUrl)
-    const messages: Record<string, string>[] = []
-    await page.exposeFunction("recordStudioAction", (message: Record<string, string>) => messages.push(message))
-    await page.evaluate((url) => {
-      const frame = document.querySelector("iframe")!
-      window.addEventListener("message", (event) => {
-        if (
-          event.origin === location.origin &&
-          event.source === frame.contentWindow &&
-          event.data?.type === "kk-studio.ide.native-action"
-        ) {
-          void (window as unknown as { recordStudioAction(message: unknown): Promise<void> }).recordStudioAction(
-            event.data,
-          )
-        }
+      const query = new URLSearchParams({
+        folder: directory,
+        workspace: otherWorkspace,
+        ew: "true",
+        payload: JSON.stringify([["openFile", otherWorkspace]]),
       })
-      frame.src = url
-    }, viewUrl)
-    const workbench = page.frameLocator("iframe")
-    const openFolder = workbench.getByRole("button", { name: "Open Folder", exact: true })
-    await expect(openFolder).toBeVisible()
-    const config = await workbench.locator("#vscode-workbench-web-configuration").getAttribute("data-settings")
-    expect(JSON.parse(config!).workspaceUri.path).toBe(workspace)
+      const urlForEpoch = (epoch: string) => `${address}/__kk/ide/view/${VIEW_A}/${epoch}/?${query}`
+      const initialUrl = urlForEpoch("1")
+      const epoch = rebind ? "2" : "1"
+      const viewUrl = urlForEpoch(epoch)
+      const hostUrl = `${address}/native-actions-fixture`
+      await page.route(hostUrl, (route) =>
+        route.fulfill({ contentType: "text/html", body: '<iframe style="width: 100%; height: 95vh"></iframe>' }),
+      )
+      await page.goto(hostUrl)
+      const messages: Record<string, string>[] = []
+      await page.exposeFunction("recordStudioAction", (message: Record<string, string>) => messages.push(message))
+      await page.evaluate((url) => {
+        const frame = document.querySelector("iframe")!
+        window.addEventListener("message", (event) => {
+          if (
+            event.origin === location.origin &&
+            event.source === frame.contentWindow &&
+            event.data?.type === "kk-studio.ide.native-action"
+          ) {
+            void (window as unknown as { recordStudioAction(message: unknown): Promise<void> }).recordStudioAction(
+              event.data,
+            )
+          }
+        })
+        frame.src = url
+      }, initialUrl)
+      const workbench = page.frameLocator("iframe")
+      const openFolder = workbench.getByRole("button", { name: "Open Folder", exact: true })
+      await expect(openFolder).toBeVisible()
+      if (rebind) {
+        await register(address, VIEW_A, epoch, workspace)
+        await page.frame({ url: initialUrl })!.goto(viewUrl, { waitUntil: "domcontentloaded" })
+        await expect(openFolder).toBeVisible()
+      }
+      const settings = await workbench.locator("#vscode-workbench-web-configuration").getAttribute("data-settings")
+      const config = JSON.parse(settings!)
+      expect(config.workspaceUri.path).toBe(workspace)
+      if (rebind) {
+        // Exercise the config that actually carries the internal restore field.
+        expect(config.productConfiguration.studioManagedView.previousBindingEpoch).toBe("1")
+      }
 
-    const quickInput = workbench.locator(".quick-input-widget")
-    const input = quickInput.locator("input")
-    const runCommand = async (title: string) => {
-      await workbench.locator(".monaco-workbench").press("Control+Shift+P")
-      await expect(input).toBeVisible()
-      await input.fill(`>${title}`)
-      const label = title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-      await quickInput
-        .locator("a")
-        .filter({ hasText: new RegExp(`^${label}$`) })
-        .click()
-    }
-    // Verify the effective client workspace, not only the injected server config.
-    await runCommand("Workspaces: Open Workspace Configuration File")
-    await expect(workbench.getByRole("tab", { name: /registered%2F空\.code-workspace/ })).toBeVisible()
+      const quickInput = workbench.locator(".quick-input-widget")
+      const input = quickInput.locator("input")
+      const runCommand = async (title: string) => {
+        await workbench.locator(".monaco-workbench").press("Control+Shift+P")
+        await expect(input).toBeVisible()
+        await input.fill(`>${title}`)
+        const label = title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        await quickInput
+          .locator("a")
+          .filter({ hasText: new RegExp(`^${label}$`) })
+          .click()
+      }
+      // Verify the effective client workspace, not only the injected server config.
+      await runCommand("Workspaces: Open Workspace Configuration File")
+      await expect(workbench.getByRole("tab", { name: /registered%2F空\.code-workspace/ })).toBeVisible()
 
-    const popupUrls: string[] = []
-    page.on("popup", (popup) => popupUrls.push(popup.url()))
-    await openFolder.click()
-    await expect(quickInput.locator(".quick-input-title")).toHaveText("Open Folder")
-    await expect(quickInput.getByText("..", { exact: true })).toBeVisible()
-    await input.fill(`${root}${path.sep}`)
-    const targetFolder = quickInput.getByText(path.basename(directory), { exact: true })
-    await targetFolder.click()
-    await expect(input).toHaveValue(`${directory}${path.sep}`)
-    await expect(targetFolder).toBeHidden()
-    await quickInput.getByRole("button", { name: "OK", exact: true }).click()
-    const actionBase = { type: "kk-studio.ide.native-action", viewId: VIEW_A, bindingEpoch: "1" }
-    await expect.poll(() => messages.length).toBe(1)
-    const { directory: pickedDirectory, ...openAction } = messages[0]
-    expect(pickedDirectory).toBe(directory)
-    expect(openAction).toEqual({ ...actionBase, action: "open-folder" })
-
-    await runCommand("New Window")
-    await runCommand("Close This Workspace")
-    await expect
-      .poll(() => messages.slice(1))
-      .toEqual([
+      const popupUrls: string[] = []
+      page.on("popup", (popup) => popupUrls.push(popup.url()))
+      await openFolder.click()
+      await expect(quickInput.locator(".quick-input-title")).toHaveText("Open Folder")
+      await expect(quickInput.getByText("..", { exact: true })).toBeVisible()
+      await input.fill(`${root}${path.sep}`)
+      const targetFolder = quickInput.getByText(path.basename(directory), { exact: true })
+      await targetFolder.click()
+      await expect(input).toHaveValue(`${directory}${path.sep}`)
+      await expect(targetFolder).toBeHidden()
+      await quickInput.getByRole("button", { name: "OK", exact: true }).click()
+      await expect.poll(() => messages.length).toBe(1)
+      await runCommand("New Window")
+      await runCommand("Close This Workspace")
+      await expect.poll(() => messages.length).toBe(3)
+      const actionBase = { type: "kk-studio.ide.native-action", viewId: VIEW_A, bindingEpoch: epoch }
+      // Studio rejects any extra key, so compare the entire payload of each message.
+      expect(messages).toStrictEqual([
+        { ...actionBase, action: "open-folder", directory },
         { ...actionBase, action: "new-window" },
         { ...actionBase, action: "close-workspace" },
       ])
-    expect(popupUrls).toEqual([])
-    expect(page.frames().map((frame) => frame.url())).toContain(viewUrl)
-    expect(await fs.readFile(workspace, "utf8")).toBe(emptyWorkspace)
+      expect(popupUrls).toEqual([])
+      expect(page.frames().map((frame) => frame.url())).toContain(viewUrl)
+      expect(await fs.readFile(workspace, "utf8")).toBe(emptyWorkspace)
 
-    // Public requests cannot opt into managed mode with client-supplied headers.
-    const standalone = await page.request.get(`${address}/`, {
-      headers: {
-        "x-kk-managed-view": "1",
-        "x-kk-view-id": VIEW_A,
-        "x-kk-binding-epoch": "1",
-        "x-kk-workspace-path": Buffer.from(workspace).toString("base64url"),
-      },
+      // Public requests cannot opt into managed mode with client-supplied headers.
+      const standalone = await page.request.get(`${address}/`, {
+        headers: {
+          "x-kk-managed-view": "1",
+          "x-kk-view-id": VIEW_A,
+          "x-kk-binding-epoch": "1",
+          "x-kk-workspace-path": Buffer.from(workspace).toString("base64url"),
+        },
+      })
+      expect(standalone.ok()).toBe(true)
+      expect(await standalone.text()).not.toContain("studioManagedView")
     })
-    expect(standalone.ok()).toBe(true)
-    expect(await standalone.text()).not.toContain("studioManagedView")
-  })
+  }
 
   test("real extension hosts and terminals are isolated per view and close with exit evidence", async ({
     codeServer,

@@ -29,7 +29,7 @@ different view.
 
 The server passes the registered workspace file to the Workbench; a managed view ignores `folder`, `workspace`, `ew`, and `payload` from the browser URL. Studio can register an empty workspace (`folders: []`) without selecting a directory. Workspace menus cannot replace that binding, but the Daemon bridge can still update workspace folders through the VS Code extension API. This is not a filesystem sandbox.
 
-Open Folder uses the VS Code picker and sends the remote URI path to Studio as-is. New Window asks Studio for another tab, and Close This Workspace (including the File menu's Close Workspace action) asks Studio to close the current tab through its normal close flow. The fixed `kk-studio.ide.native-action` message carries the view ID and binding epoch, and the directory only for Open Folder. Delivery is to the same-origin parent; a top-level managed Workbench does not open another browser tab as a fallback. Open File stays in the current editor. Standalone code-server keeps its usual commands and navigation.
+Open Folder uses the VS Code picker and sends the remote URI path to Studio as-is. New Window asks Studio for another tab, and Close This Workspace (including the File menu's Close Workspace action) asks Studio to close the current tab through its normal close flow. The `kk-studio.ide.native-action` message contains only `type`, `viewId`, `bindingEpoch`, and `action`, plus `directory` for Open Folder. After a rebind, it carries the current epoch; the previous epoch stays in the workbench configuration for layout recovery. Delivery is to the same-origin parent; a top-level managed Workbench does not open another browser tab as a fallback. Open File stays in the current editor. Standalone code-server keeps its usual commands and navigation.
 
 ## Editor layout after refresh
 
@@ -157,10 +157,11 @@ each view, rebinds one view to a higher epoch, verifies the old extension host
 exited while its terminal stayed alive, verifies the other view is unaffected,
 and closes both with PID exit evidence. It also checks normal-close dirty
 rejection, the service-worker scope, and a close-during-terminal-start race.
-The native-action case embeds the Workbench in a same-origin iframe, verifies
-that URL parameters do not replace its registered workspace, and checks all
-three messages. The iframe navigation cases exercise checkpoint recovery across
-a rebind and rejection after close and fresh registration. The storage suite
+The native-action cases embed the Workbench in a same-origin iframe, verify
+that URL parameters do not replace its registered workspace, and check the exact
+fields of all three messages after registration and after rebind. The iframe
+navigation cases exercise checkpoint recovery across a rebind and rejection
+after close and fresh registration. The storage suite
 checks both browser and remote storage, including checkpoint invalidation when a
 hidden document becomes visible.
 

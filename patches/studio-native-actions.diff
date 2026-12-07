@@ -316,10 +316,10 @@ index bd4521a0..bfc02592 100644
  		this.inAutomationContext = InAutomationContext.bindTo(this.contextKeyService);
 diff --git a/lib/vscode/src/vs/workbench/browser/studioNativeActions.ts b/lib/vscode/src/vs/workbench/browser/studioNativeActions.ts
 new file mode 100644
-index 00000000..0350c597
+index 00000000..1591c1cf
 --- /dev/null
 +++ b/lib/vscode/src/vs/workbench/browser/studioNativeActions.ts
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,21 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
@@ -330,9 +330,15 @@ index 00000000..0350c597
 +
 +type NativeAction = { action: 'open-folder'; directory: string } | { action: 'new-window' | 'close-workspace' };
 +
-+export function postStudioNativeAction(view: NonNullable<IProductConfiguration['studioManagedView']>, action: NativeAction): void {
++export function postStudioNativeAction({ viewId, bindingEpoch }: NonNullable<IProductConfiguration['studioManagedView']>, action: NativeAction): void {
 +	if (mainWindow.parent !== mainWindow) {
-+		mainWindow.parent.postMessage({ type: 'kk-studio.ide.native-action', ...view, ...action }, mainWindow.location.origin);
++		mainWindow.parent.postMessage({
++			type: 'kk-studio.ide.native-action',
++			viewId,
++			bindingEpoch,
++			action: action.action,
++			...(action.action === 'open-folder' ? { directory: action.directory } : {}),
++		}, mainWindow.location.origin);
 +	}
 +}
 diff --git a/lib/vscode/src/vs/workbench/common/contextkeys.ts b/lib/vscode/src/vs/workbench/common/contextkeys.ts
