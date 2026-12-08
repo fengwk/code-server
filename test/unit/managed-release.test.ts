@@ -27,11 +27,11 @@ describe("managed release", () => {
 
   // Dispatch packaging and publishing must agree on the candidate version,
   // and the source metadata keeps the upstream code-server tag separate.
-  it("targets the 4.146.0-kk.3 candidate without replacing the previous tag", () => {
-    assert.equal(workflow.match(/4\.146\.0-kk\.3/g)?.length, 2)
-    assert.doesNotMatch(workflow, /4\.146\.0-kk\.[12]\b/)
-    assert.ok(workflow.includes('--arg upstreamTag "v4.146.0"'))
-    assert.ok(workflow.includes("tag=v4.146.0-kk.3"))
+  it("targets the 4.149.0-kk.1 candidate without replacing the previous tag", () => {
+    assert.equal(workflow.match(/4\.149\.0-kk\.1/g)?.length, 2)
+    assert.doesNotMatch(workflow, /4\.146\.0/)
+    assert.ok(workflow.includes('--arg upstreamTag "v4.149.0"'))
+    assert.ok(workflow.includes("tag=v4.149.0-kk.1"))
   })
 
   // A managed-view patch that misses a VS Code file leaves the built server
@@ -42,7 +42,7 @@ describe("managed release", () => {
       .readFileSync(path.join(root, "patches/series"), "utf8")
       .split("\n")
       .filter((line) => line.length > 0)
-    assert.equal(series.length, 35)
+    assert.equal(series.length, 34)
     assert.equal(new Set(series).size, series.length)
     assert.deepEqual(series.slice(-6), [
       "csp-hashes.diff",
