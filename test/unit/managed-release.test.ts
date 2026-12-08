@@ -190,6 +190,9 @@ describe("managed release", () => {
       "sha256sum --check --strict",
       ".forkCommit == $fork and .submoduleCommit == $submodule",
       'git ls-remote --refs origin "refs/tags/$tag"',
+      // A retry may reuse a tag pushed by an earlier attempt, but only for this commit.
+      'tagged=$(git rev-parse "refs/tags/$tag^{commit}")',
+      'if [[ "$tagged" != "$GITHUB_SHA" ]]; then',
       'gh release view "$tag" --repo "$repo"',
       'tag -a "$tag" "$GITHUB_SHA"',
       'git push origin "refs/tags/$tag"',
@@ -268,6 +271,8 @@ describe("managed release", () => {
       "Chromium",
       "--retries",
       "0",
+      "--trace",
+      "retain-on-failure",
       "e2e/managed-workspaces.test.ts",
       "e2e/managed-views.test.ts",
       "e2e/storage.test.ts",
@@ -327,6 +332,13 @@ describe("managed release", () => {
     assert.ok(compile.steps.indexOf(upload) < compile.steps.indexOf(step(compile, "Run the managed-view node suite")))
     const download = packaging.steps.find(({ uses }) => uses?.startsWith("actions/download-artifact@"))!
     assert.equal(download.with?.name, upload.with?.name)
+    // Git Bash tar on Windows treats "D:\..." archive names as remote hosts,
+    // so the archive must be downloaded and extracted through a relative path.
+    assert.equal(download.with?.path, ".vscode-compiled")
+    assert.match(
+      step(packaging, "Extract compiled VS Code").run!,
+      /^tar -xf \.vscode-compiled\/vscode-compiled\.tar -C lib\/vscode$/m,
+    )
     const wait = step(packaging, "Wait for compile and its tests")
     assert.equal(wait.run, "node ci/build/managed-release.mjs wait compile")
     const order = [

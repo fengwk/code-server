@@ -276,13 +276,18 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: node ci/build/managed-release.mjs wait compile
 
+      # Keep the archive path relative: Git Bash tar on Windows reads a drive
+      # letter in "D:\a\_temp\..." as a remote host name.
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           name: vscode-compiled
-          path: ${{ runner.temp }}
+          path: .vscode-compiled
 
       - name: Extract compiled VS Code
-        run: tar -xf "$RUNNER_TEMP/vscode-compiled.tar" -C lib/vscode
+        run: |
+          set -euo pipefail
+          tar -xf .vscode-compiled/vscode-compiled.tar -C lib/vscode
+          rm -rf .vscode-compiled
 
       - *managed-views
 
@@ -369,7 +374,7 @@ jobs:
         run: |
           set -euo pipefail
           ./test/node_modules/.bin/playwright install --with-deps chromium
-          CODE_SERVER_TEST_ENTRY="$PWD/release" pnpm run test:e2e --project Chromium --retries 0 e2e/managed-workspaces.test.ts e2e/managed-views.test.ts e2e/storage.test.ts
+          CODE_SERVER_TEST_ENTRY="$PWD/release" pnpm run test:e2e --project Chromium --retries 0 --trace retain-on-failure e2e/managed-workspaces.test.ts e2e/managed-views.test.ts e2e/storage.test.ts
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         if: failure() && steps.smoke.outcome == 'failure'
@@ -447,10 +452,16 @@ jobs:
               'length == 1 and (.[0] | .forkCommit == $fork and .submoduleCommit == $submodule)' "$dir/$base-source.json"
           done
 
+          # An earlier attempt may have pushed the tag and then failed before the
+          # release existed. Reuse that tag only when it names this exact commit.
           remote_tag=$(git ls-remote --refs origin "refs/tags/$tag")
           if [[ -n "$remote_tag" ]]; then
-            echo "tag $tag already exists and will not be replaced" >&2
-            exit 1
+            git fetch --quiet --no-tags origin "refs/tags/$tag:refs/tags/$tag"
+            tagged=$(git rev-parse "refs/tags/$tag^{commit}")
+            if [[ "$tagged" != "$GITHUB_SHA" ]]; then
+              echo "tag $tag already names $tagged and will not be replaced" >&2
+              exit 1
+            fi
           fi
           set +e
           view=$(gh release view "$tag" --repo "$repo" 2>&1)
@@ -464,9 +475,11 @@ jobs:
             echo "could not determine whether release $tag exists: $view" >&2
             exit 1
           fi
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            tag -a "$tag" "$GITHUB_SHA" -m "$tag"
-          git push origin "refs/tags/$tag"
+          if [[ -z "$remote_tag" ]]; then
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              tag -a "$tag" "$GITHUB_SHA" -m "$tag"
+            git push origin "refs/tags/$tag"
+          fi
           gh release create "$tag" \
             --repo "$repo" \
             --title "$tag" \

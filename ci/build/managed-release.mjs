@@ -22,7 +22,8 @@ export function releaseApi({ apiUrl, repo, token, fetch: fetchImpl = globalThis.
   }
 
   return {
-    async waitForJobs(runId, attempt, names, { signal = AbortSignal.timeout(20 * 60_000), interval = 10_000 } = {}) {
+    // Waiting is cheap; the bound only catches a compile job that never finishes.
+    async waitForJobs(runId, attempt, names, { signal = AbortSignal.timeout(60 * 60_000), interval = 10_000 } = {}) {
       for (;;) {
         const successful = new Set()
         for await (const job of list(`runs/${runId}/attempts/${attempt}/jobs`, "jobs", signal)) {

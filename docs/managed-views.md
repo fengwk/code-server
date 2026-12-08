@@ -196,5 +196,7 @@ code-server-4.149.0-kk.1-macos-arm64.tar.gz
 Each archive has a `.sha256` file and a `-source.json` file. Before publishing,
 the workflow verifies all 15 files, the archive checksums, and the fork and
 VS Code submodule commits recorded in the source metadata. It refuses an
-existing tag or release, pushes an annotated tag for the verified commit,
-then creates a draft release, uploads the files, and publishes the draft.
+existing release or a tag that names another commit, pushes an annotated tag
+for the verified commit (or reuses the tag an interrupted attempt already
+pushed for it), then creates a draft release, uploads the files, and publishes
+the draft.
