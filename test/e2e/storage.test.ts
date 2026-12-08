@@ -85,15 +85,22 @@ for (const tc of tests) {
 
     test("should store workbench state and secrets", async ({ codeServerPage }) => {
       const { page } = codeServerPage
-      // Create and open a file.
+      // The activation notice is an info toast that hides after 10 s, and the helper
+      // waits for that toast without a timeout. Wait before any slower step so a
+      // loaded runner cannot let it expire first.
+      await codeServerPage.waitForTestExtensionLoaded()
+
+      // Create and open a file. This suite checks persistence, not menu focus: the
+      // menu-driven openFile() retries forever and swallows its own errors, so when
+      // it stalled on a loaded CI runner the run showed only a bare test timeout.
       const dir = await codeServerPage.workspaceDir
       const file = path.join(dir, "foo")
       await fs.writeFile(file, "bar")
-      await codeServerPage.openFile(file)
+      await page.locator(".explorer-folders-view").getByText("foo", { exact: true }).dblclick()
+      await codeServerPage.waitForTab(file)
 
       // Store a secret.
       const secret = "foo-bar-baz"
-      await codeServerPage.waitForTestExtensionLoaded()
       await runCommand(page, "code-server: Set test secret")
       const quickInput = page.locator(".quick-input-widget")
       await expect(quickInput.getByText(/^Secret to store\b/)).toBeVisible()
