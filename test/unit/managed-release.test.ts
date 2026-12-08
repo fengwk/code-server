@@ -1,4 +1,5 @@
 import * as fs from "fs"
+import { execFileSync } from "node:child_process"
 import assert from "node:assert/strict"
 import { createRequire } from "node:module"
 import { describe, it } from "node:test"
@@ -12,6 +13,28 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
 
 describe("managed release", () => {
   const workflow = fs.readFileSync(path.join(root, ".github/workflows/managed-release.yml"), "utf8")
+  type Step = { name?: string; id?: string; if?: string; run?: string; uses?: string; with?: Record<string, unknown> }
+  type Job = { if: string; needs?: unknown; "runs-on": string; permissions?: Record<string, string>; steps: Step[] }
+  const config = yaml.load(workflow) as {
+    on: {
+      push: { branches: string[]; tags?: unknown }
+      workflow_dispatch: { inputs: { publish: { default: boolean } } }
+    }
+    env: Record<string, string>
+    concurrency: { group: string }
+    jobs: {
+      compile: Job
+      package: Job & { strategy: { matrix: { include: { asset: string; runner: string }[] } } }
+      publish: Job
+    }
+  }
+  const { compile, package: packaging, publish } = config.jobs
+  const targets = ["linux-amd64", "linux-arm64", "windows-amd64", "macos-amd64", "macos-arm64"]
+  const step = (job: Job, name: string) => {
+    const result = job.steps.find((step) => step.name === name)
+    assert.ok(result, `missing step: ${name}`)
+    return result
+  }
 
   // The downstream release path is one workflow. Upstream npm, package, and
   // container workflows must not remain as competing publishers.
@@ -28,10 +51,12 @@ describe("managed release", () => {
   // Dispatch packaging and publishing must agree on the candidate version,
   // and the source metadata keeps the upstream code-server tag separate.
   it("targets the 4.149.0-kk.1 candidate without replacing the previous tag", () => {
-    assert.equal(workflow.match(/4\.149\.0-kk\.1/g)?.length, 2)
+    assert.deepEqual(config.env, { VERSION: "4.149.0-kk.1", UPSTREAM_TAG: "v4.149.0" })
+    assert.equal(workflow.match(/4\.149\.0-kk\.1/g)?.length, 1)
+    assert.equal(workflow.match(/v4\.149\.0/g)?.length, 1)
     assert.doesNotMatch(workflow, /4\.146\.0/)
-    assert.ok(workflow.includes('--arg upstreamTag "v4.149.0"'))
-    assert.ok(workflow.includes("tag=v4.149.0-kk.1"))
+    assert.ok(workflow.includes('--arg upstreamTag "$UPSTREAM_TAG"'))
+    assert.ok(workflow.includes('tag="v$VERSION"'))
   })
 
   // A managed-view patch that misses a VS Code file leaves the built server
@@ -132,36 +157,73 @@ describe("managed release", () => {
     assert.doesNotMatch(patch, /openView|autoReveal|workbench\.files\.action\.refreshFilesExplorer/)
   })
 
-  // Asset names and provenance are fixed by the product contract, not derived
-  // from the host that happens to run the job.
-  it("publishes the five native platform archives without replacing an existing release", () => {
-    for (const target of ["linux-amd64", "linux-arm64", "windows-amd64", "macos-amd64", "macos-arm64"]) {
-      assert.ok(workflow.includes(`-$target.tar.gz`), target)
+  // Publishing promotes exact artifacts from another run and never builds or
+  // overwrites a tag or release.
+  it("only promotes a successful build on a publish dispatch from kk-studio", () => {
+    assert.deepEqual(Object.keys(config.jobs), ["compile", "package", "publish"])
+    assert.deepEqual(config.on.push, { branches: ["kk-studio"] })
+    assert.equal(config.on.workflow_dispatch.inputs.publish.default, false)
+    assert.equal(compile.if, "github.event_name != 'workflow_dispatch' || !inputs.publish")
+    assert.equal(packaging.if, compile.if)
+    assert.equal(
+      publish.if,
+      "github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/kk-studio'",
+    )
+    assert.equal(publish.needs, undefined)
+    assert.match(config.concurrency.group, /inputs\.publish && 'publish' \|\| 'build'/)
+    assert.deepEqual(publish.permissions, { contents: "write", actions: "read" })
+    assert.doesNotMatch(publish.steps.map(({ run }) => run).join("\n"), /pnpm|build-vscode|core-ci/)
+    assert.ok(
+      step(publish, "Find the newest successful build for this commit").run!.includes(
+        `managed-release.mjs find-build "code-server-$VERSION-"{${targets.join(",")}}`,
+      ),
+    )
+    const download = publish.steps.find(({ uses }) => uses?.startsWith("actions/download-artifact@"))!
+    assert.equal(download.with?.["run-id"], "${{ steps.candidate.outputs.run-id }}")
+    assert.equal(download.with?.["artifact-ids"], "${{ steps.candidate.outputs.artifact-ids }}")
+    assert.equal(download.with?.["merge-multiple"], undefined)
+    const run = step(publish, "Publish without replacing an existing release or asset").run!
+    for (const command of [
+      `for target in ${targets.join(" ")}; do`,
+      'git ls-tree "$GITHUB_SHA" -- lib/vscode',
+      '"$archive" "$archive.sha256" "$base-source.json"',
+      "sha256sum --check --strict",
+      ".forkCommit == $fork and .submoduleCommit == $submodule",
+      'git ls-remote --refs origin "refs/tags/$tag"',
+      'gh release view "$tag" --repo "$repo"',
+      'tag -a "$tag" "$GITHUB_SHA"',
+      'git push origin "refs/tags/$tag"',
+      "--draft",
+      '"${assets[@]}"',
+      "--draft=false",
+    ]) {
+      assert.ok(run.includes(command), command)
     }
-    assert.ok(workflow.includes("runs-on: ${{ matrix.runner }}"))
-    assert.ok(workflow.includes("macos-15-intel"))
-    assert.ok(workflow.includes("windows-2022"))
-    assert.ok(workflow.includes("ubuntu-22.04"))
-    assert.ok(workflow.includes("ubuntu-22.04-arm"))
-    assert.ok(workflow.includes("code-server-$version-$target-source.json"))
-    assert.ok(workflow.includes("bundledNode"))
-    assert.ok(workflow.includes("first configuration snapshot"))
-    assert.ok(workflow.includes("managed-workspaces.test.ts"))
-    assert.ok(workflow.includes("--draft"))
-    assert.ok(workflow.includes("upstreamTag"))
-    assert.ok(workflow.includes("forkCommit"))
-    assert.ok(workflow.includes("submoduleCommit"))
-    assert.ok(workflow.includes("buildNode"))
-    assert.ok(!workflow.includes("softprops/action-gh-release"))
-    assert.ok(workflow.includes('gh release view "$tag" --repo "$repo"'))
-    assert.ok(workflow.includes("already exists and will not be replaced"))
+    assert.doesNotMatch(run, /--force|--clobber/)
+    const source = step(packaging, "Record source metadata").run!
+    for (const key of [
+      "upstreamTag",
+      "forkCommit",
+      "submoduleCommit",
+      "buildNode",
+      "vscodeNode",
+      "bundledNode",
+      "os",
+      "arch",
+    ]) {
+      assert.ok(source.includes(`${key}:$${key}`), key)
+    }
   })
 
   // Source downloads need authenticated API access; package jobs never need
   // release write permissions or an x86_64 compiler on their ARM64 host.
   it("uses read-only authenticated source downloads and host-compatible ARM64 compilers", () => {
     assert.match(workflow, /permissions:\n {2}contents: read/)
-    assert.match(workflow, /name: Build from source\n {8}env:\n {10}GITHUB_TOKEN: \$\{\{ github.token \}\}/)
+    assert.match(
+      workflow,
+      /name: Install source build dependencies\n {8}env:\n {10}GITHUB_TOKEN: \$\{\{ github.token \}\}/,
+    )
+    assert.deepEqual(packaging.permissions, { contents: "read", actions: "read" })
     assert.ok(workflow.includes("::add-mask::"))
     assert.ok(workflow.includes('if [[ "$OS" == linux && "$ARCH" == amd64 ]]'))
     assert.ok(workflow.includes("export CC=gcc CXX=g++"))
@@ -171,7 +233,9 @@ describe("managed release", () => {
   // The browser runner resolves --run against the selected build output and
   // can otherwise exit successfully without executing a single test.
   it("runs the built workspace snapshot suite and rejects missing or skipped cases", () => {
-    assert.ok(workflow.includes("pnpm run test-browser-no-install --build --browser chromium"))
+    const run = step(compile, "Run the workspace snapshot browser suite").run!
+    assert.doesNotMatch(packaging.steps.map(({ run }) => run).join("\n"), /test-browser-no-install/)
+    assert.ok(run.includes("pnpm run test-browser-no-install --build --browser chromium"))
     assert.ok(
       workflow.includes(
         "--run out-build/vs/workbench/services/configuration/test/browser/configurationService.test.js",
@@ -187,45 +251,12 @@ describe("managed release", () => {
   // The real-child regression runs on every native build; Linux AMD64 also
   // exercises the managed and storage browser suites against its release.
   it("gates native builds on managed-view node tests and Linux AMD64 on browser smoke tests", () => {
-    const parsed = yaml.load(workflow) as {
-      jobs: {
-        package: {
-          strategy: { matrix: { include: { asset: string }[] } }
-          steps: { name?: string; if?: string; run?: string; uses?: string; with?: Record<string, string> }[]
-        }
-      }
-    }
-    const job = parsed.jobs.package
-    assert.deepEqual(
-      job.strategy.matrix.include.map(({ asset }) => asset),
-      ["linux-amd64", "linux-arm64", "windows-amd64", "macos-amd64", "macos-arm64"],
-    )
-    const build = job.steps.find(({ name }) => name === "Build from source")!
-    assert.equal(build.if, undefined)
-    const commands = build.run!.split("\n").map((line) => line.trim())
-    const pnpmSetup = job.steps.findIndex(({ uses }) => uses?.startsWith("pnpm/action-setup@"))
-    const nodeSetup = job.steps.findIndex(({ uses }) => uses?.startsWith("actions/setup-node@"))
-    assert.ok(pnpmSetup >= 0 && pnpmSetup < nodeSetup)
-    assert.equal(job.steps[nodeSetup].with?.cache, "pnpm")
-    assert.deepEqual(job.steps[nodeSetup].with?.["cache-dependency-path"].trim().split("\n"), [
-      "pnpm-lock.yaml",
-      "test/pnpm-lock.yaml",
-      "test/e2e/extensions/test-extension/pnpm-lock.yaml",
-      "lib/vscode/**/pnpm-lock.yaml",
-    ])
-    const buildInstall = commands.indexOf("cd lib/vscode/build")
-    const preinstall = commands.indexOf("pnpm run preinstall")
-    const rootInstall = commands.indexOf("SKIP_SUBMODULE_DEPS=1 pnpm install --frozen-lockfile")
-    assert.ok(buildInstall >= 0 && buildInstall < preinstall && preinstall < rootInstall)
-    assert.equal(commands[buildInstall + 1], "pnpm install --frozen-lockfile")
-    assert.equal(commands[preinstall + 1], "pnpm install --frozen-lockfile")
-    const core = commands.indexOf("pnpm run gulp core-ci")
-    assert.ok(core > rootInstall)
-    assert.equal(
-      commands[core + 1],
-      "node test/unit/node/index.ts --build --run out-build/vs/server/test/node/managedViews.test.ts --timeout 30000",
-    )
-    const smoke = job.steps.find(({ name }) => name === "Smoke two workspaces in one server")!
+    const smoke = step(packaging, "Smoke two workspaces in one server")
+    const results = packaging.steps.find(({ with: inputs }) => inputs?.path === "test/test-results")!
+    assert.equal(results.if, "failure() && steps.smoke.outcome == 'failure'")
+    assert.equal(results.with?.name, "playwright-linux-amd64-attempt-${{ github.run_attempt }}")
+    assert.ok(packaging.steps.indexOf(smoke) < packaging.steps.indexOf(results))
+    assert.equal(smoke.id, "smoke")
     assert.equal(smoke.if, "matrix.asset == 'linux-amd64'")
     const e2e = smoke.run!.split("\n").find((line) => line.includes("pnpm run test:e2e"))!
     assert.deepEqual(e2e.trim().split(/\s+/), [
@@ -243,6 +274,85 @@ describe("managed release", () => {
     ])
   })
 
+  // Keep installs parallel, then gate all native packaging on successful
+  // compile and tests, not merely on the presence of the tar.
+  it("compiles once and packages the shared outputs on five pinned native runners", () => {
+    assert.equal(compile["runs-on"], "ubuntu-22.04-arm")
+    assert.equal(packaging["runs-on"], "${{ matrix.runner }}")
+    assert.equal(packaging.needs, undefined)
+    assert.deepEqual(
+      packaging.strategy.matrix.include.map(({ asset }) => asset),
+      targets,
+    )
+    assert.deepEqual(
+      packaging.strategy.matrix.include.map(({ runner }) => runner),
+      ["ubuntu-22.04", "ubuntu-22.04-arm", "windows-2022", "macos-15-intel", "macos-15"],
+    )
+    assert.doesNotMatch(workflow, /gulp core-ci|cache: pnpm|cache-dependency-path/)
+    for (const job of [compile, packaging, publish]) {
+      const setup = job.steps.find(({ uses }) => uses?.startsWith("actions/setup-node@"))!
+      assert.equal(setup.with?.cache, undefined)
+      assert.equal(setup.with?.["package-manager-cache"], false)
+      if (job === publish) continue
+      const pnpm = job.steps.findIndex(({ uses }) => uses?.startsWith("pnpm/action-setup@"))
+      assert.ok(pnpm >= 0 && pnpm < job.steps.indexOf(setup))
+      const commands = step(job, "Install source build dependencies")
+        .run!.split("\n")
+        .map((line) => line.trim())
+      const buildInstall = commands.indexOf("cd lib/vscode/build")
+      const preinstall = commands.indexOf("pnpm run preinstall")
+      const rootInstall = commands.indexOf("SKIP_SUBMODULE_DEPS=1 pnpm install --frozen-lockfile")
+      assert.ok(buildInstall >= 0 && buildInstall < preinstall && preinstall < rootInstall)
+      assert.equal(commands[buildInstall + 1], "pnpm install --frozen-lockfile")
+      assert.equal(commands[preinstall + 1], "pnpm install --frozen-lockfile")
+      assert.equal(
+        step(job, "Run the managed-view node suite").run,
+        "node test/unit/node/index.ts --build --run out-build/vs/server/test/node/managedViews.test.ts --timeout 30000",
+      )
+    }
+    const build = step(compile, "Compile VS Code once")
+    assert.match(build.run!, /^ci\/build\/build-vscode\.sh compile$/m)
+    assert.match(
+      build.run!,
+      /tar -cf .*vscode-compiled\.tar.*\n\s+out-build out-vscode-reh-web-min \.build\/extensions/,
+    )
+    assert.match(
+      step(compile, "Check the release pipeline contract").run!,
+      /--test test\/unit\/managed-release\.test\.ts/,
+    )
+    const upload = compile.steps.find(({ uses }) => uses?.startsWith("actions/upload-artifact@"))!
+    assert.equal(upload.with?.name, "vscode-compiled")
+    assert.equal(upload.with?.["retention-days"], 1)
+    assert.ok(compile.steps.indexOf(build) < compile.steps.indexOf(upload))
+    assert.ok(compile.steps.indexOf(upload) < compile.steps.indexOf(step(compile, "Run the managed-view node suite")))
+    const download = packaging.steps.find(({ uses }) => uses?.startsWith("actions/download-artifact@"))!
+    assert.equal(download.with?.name, upload.with?.name)
+    const wait = step(packaging, "Wait for compile and its tests")
+    assert.equal(wait.run, "node ci/build/managed-release.mjs wait compile")
+    const order = [
+      step(packaging, "Install source build dependencies"),
+      wait,
+      download,
+      step(packaging, "Extract compiled VS Code"),
+      step(packaging, "Run the managed-view node suite"),
+      step(packaging, "Build and verify the platform package"),
+      step(packaging, "Record source metadata"),
+      step(packaging, "Smoke two workspaces in one server"),
+      packaging.steps.find(
+        ({ with: inputs }) => inputs?.name === "code-server-${{ env.VERSION }}-${{ matrix.asset }}",
+      )!,
+    ]
+    assert.ok(
+      order.every(
+        (item, index) => index === 0 || packaging.steps.indexOf(item) > packaging.steps.indexOf(order[index - 1]),
+      ),
+    )
+    assert.equal(order.at(-1)!.with?.["retention-days"], 30)
+    const packageBuild = step(packaging, "Build and verify the platform package").run!
+    assert.match(packageBuild, /pnpm run build\nci\/build\/build-vscode\.sh package\nKEEP_MODULES=1 pnpm run release/)
+    assert.match(packageBuild, /bundledNode\.startsWith\("v24\."\)/)
+  })
+
   // Search uses the universal package API, not the build-only ripgrep layout.
   // Windows setup must actually install rsync before the source build starts.
   it("executes the bundled search binary and verifies the Windows copy tool", () => {
@@ -257,7 +367,10 @@ describe("managed release", () => {
   // Every bundled addon is still loaded: CI supplies MSAL's GTK dependency, and
   // Darwin builds Kerberos against its system libraries rather than Linux RTLD names.
   it("supplies native verification dependencies without skipping addon loads", () => {
-    assert.match(workflow, /sudo apt-get install -y .*libwebkit2gtk-4\.1-0/)
+    assert.match(
+      step(packaging, "Install Linux build dependencies").run!,
+      /sudo apt-get install -y .*libwebkit2gtk-4\.1-0/,
+    )
     assert.match(workflow, /name: Install macOS build dependencies\n {8}if: matrix\.os == 'macos'\n {8}run: \|/)
     assert.ok(workflow.includes('echo "GYP_DEFINES=kerberos_use_rtld=false" >> "$GITHUB_ENV"'))
     assert.ok(workflow.includes("for (const native of natives)"))
@@ -300,6 +413,7 @@ describe("copilot source exclusion", () => {
   // Removing the extension after packaging is not sufficient: the dedicated
   // compile and archive tasks must not run in the source build.
   it("removes the dedicated copilot compile and packaging tasks", () => {
+    assert.equal(build.match(/pnpm run gulp core-ci/g)?.length, 1)
     assert.doesNotMatch(build, /compile-copilot-extension-full-build/)
     assert.match(build, /extensions\/copilot/)
     assert.doesNotMatch(reh, /compileCopilotExtensionBuildTask/)
@@ -314,7 +428,19 @@ describe("copilot source exclusion", () => {
 describe("node version contract", () => {
   it("uses the same Node 24 declared by code-server and VS Code", () => {
     const codeServer = fs.readFileSync(path.join(root, ".node-version"), "utf8").trim()
-    const vscode = fs.readFileSync(path.join(root, "lib/vscode/.nvmrc"), "utf8").trim()
+    const vscodePin = path.join(root, "lib/vscode/.nvmrc")
+    // An isolated worktree can read the same pinned blob from another local
+    // VS Code checkout without populating or editing its submodule.
+    let vscode: string
+    if (!fs.existsSync(vscodePin) && process.env.VSCODE_TEST_REPO) {
+      const gitlink = execFileSync("git", ["rev-parse", "HEAD:lib/vscode"], { cwd: root, encoding: "utf8" }).trim()
+      vscode = execFileSync("git", ["show", `${gitlink}:.nvmrc`], {
+        cwd: process.env.VSCODE_TEST_REPO,
+        encoding: "utf8",
+      }).trim()
+    } else {
+      vscode = fs.readFileSync(vscodePin, "utf8").trim()
+    }
     assert.equal(codeServer, "24.22.3")
     assert.equal(vscode, "24.22.3")
     assert.equal(codeServer.startsWith("24."), true)

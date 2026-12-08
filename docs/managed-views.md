@@ -138,15 +138,15 @@ KEEP_MODULES=1 pnpm run release
 CODE_SERVER_TEST_ENTRY="$PWD/release" pnpm run test:e2e \
   --project Chromium --retries 0 e2e/managed-workspaces.test.ts e2e/managed-views.test.ts e2e/storage.test.ts
 node --experimental-strip-types --test test/unit/managed-release.test.ts
+node --test test/unit/managed-release-api.test.mjs
 pnpm run test:unit --coverage=false --runInBand test/unit/node/managedViews.test.ts
 ```
 
-The embedded tracker and the extension-host and terminal races are covered by the
-VS Code node test:
+The VS Code node suite covers the embedded tracker and the extension-host and
+terminal races. Run it against the compiled output from `build:vscode`:
 
 ```bash
 cd lib/vscode
-pnpm run gulp core-ci
 node test/unit/node/index.ts --build \
   --run out-build/vs/server/test/node/managedViews.test.ts --timeout 30000
 ```
@@ -167,20 +167,21 @@ hidden document becomes visible.
 
 ## Release entry
 
-The managed release workflow is `.github/workflows/managed-release.yml`. A branch
-push to `kk-studio` builds all five packages; publishing requires an explicit
-workflow dispatch with `publish=true` or a `v*-kk.*` tag. The candidate tag is:
+The [Managed release workflow](../.github/workflows/managed-release.yml) builds
+on a push to `kk-studio` or a dispatch with `publish=false`. It compiles VS Code
+once on Linux ARM64 and runs the workspace snapshot browser suite there. The five
+native runners install their dependencies in parallel, then use that compiled
+output after the compile job passes. Every platform runs the managed-view node
+suite and verifies native module loading and Copilot exclusion. Linux AMD64 also
+runs the managed workspace, managed view, and storage smoke tests against its
+packaged build; a smoke failure uploads Playwright results for that run attempt.
 
-```text
-v4.149.0-kk.1
-```
-
-To validate without releasing, dispatch the workflow with `publish=false`.
-Check all five native builds, including the managed-view node suite, native
-module loading, and Copilot exclusion. Both Linux targets must pass the workspace
-snapshot browser suite, and Linux AMD64 must pass the managed workspace,
-managed view, and storage smoke tests against its packaged build. Confirm that
-each target uploads its archive, checksum, and source metadata.
+To release `v4.149.0-kk.1`, first confirm the commit at the tip of `kk-studio`
+has a successful build with all five platform artifacts. Dispatch the same
+workflow on `kk-studio` with `publish=true`. This does not rebuild or wait for an
+in-progress build: it promotes the newest successful build of that exact commit
+with all five artifacts still available. Platform artifacts are kept for 30 days.
+A tag push does not trigger the workflow.
 
 Expected assets per target:
 
@@ -192,6 +193,8 @@ code-server-4.149.0-kk.1-macos-amd64.tar.gz
 code-server-4.149.0-kk.1-macos-arm64.tar.gz
 ```
 
-Each archive has a `.sha256` file and a `-source.json` file. The publish job
-creates a draft release, uploads the artifacts, and refuses to replace an
-existing release or asset.
+Each archive has a `.sha256` file and a `-source.json` file. Before publishing,
+the workflow verifies all 15 files, the archive checksums, and the fork and
+VS Code submodule commits recorded in the source metadata. It refuses an
+existing tag or release, pushes an annotated tag for the verified commit,
+then creates a draft release, uploads the files, and publishes the draft.

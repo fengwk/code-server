@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builds vscode into lib/vscode/out-vscode.
+# Compile shared VS Code output and/or assemble the target REH web package.
 
 # MINIFY controls whether a minified version of vscode is built.
 MINIFY=${MINIFY-true}
@@ -35,31 +35,8 @@ copy-bin-script() {
   fix-bin-script "$1"
 }
 
-main() {
-  cd "$(dirname "${0}")/../.."
-
-  source ./ci/lib.sh
-
-  # Set the commit Code will embed into the product.json.  We need to do this
-  # since Code tries to get the commit from the `.git` directory which will fail
-  # as it is a submodule.
-  #
-  # Also, we use code-server's commit rather than VS Code's otherwise it would
-  # not update when only our patch files change, and that will cause caching
-  # issues where the browser keeps using outdated code.
-  export BUILD_SOURCEVERSION
-  BUILD_SOURCEVERSION=$(git rev-parse HEAD)
-
-  pushd lib/vscode
-
-  if [[ ! ${VERSION-} ]]; then
-    echo "VERSION not set. Please set before running this script:"
-    echo "VERSION='0.0.0' pnpm run build:vscode"
-    exit 1
-  fi
-
+patch-product-json() {
   # Modify the product.json:
-  # - Add the date
   # - Set the code-server name.
   # - Add our links
   # - Enable telemetry (this just makes telemetry available; telemetry can still
@@ -70,11 +47,9 @@ main() {
   #   server version, so there is no browser distribution, and this key is not
   #   added automatically.
   #
-  # This needs to be done before building as Code will read this file and embed
-  # it into the client-side code.
-  git checkout product.json             # Reset in case the script exited early.
-  cp product.json product.original.json # Since jq has no inline edit.
-  jq --slurp '.[0] * .[1]' product.original.json <(
+  # Both core compilation and platform packaging read this file.
+  git checkout -- product.json # Reset in case a previous build exited early.
+  jq --slurp '.[0] * .[1]' product.json <(
     cat << EOF
   {
     "enableTelemetry": true,
@@ -116,13 +91,24 @@ main() {
     }
   }
 EOF
-  ) > product.json
+  ) > product.patched.json
+  mv product.patched.json product.json
+}
 
-  pnpm run gulp core-ci
+with-patched-product() (
+  cd lib/vscode
+  # Restore the original product so the dev client and server agree on the commit.
+  trap 'rm -f product.patched.json; git checkout -- product.json' EXIT
+  patch-product-json
+  "$@"
+)
+
+package-vscode() {
   pnpm run gulp "vscode-reh-web-$VSCODE_TARGET${MINIFY:+-min}-ci"
 
   # The source build must keep the editor extensions and must not ship the
   # built-in Copilot extension or its dedicated packaging output.
+  # shellcheck disable=SC2016
   node --input-type=module -e '
     import fs from "node:fs";
     const root = `../vscode-reh-web-${process.env.VSCODE_TARGET}`;
@@ -137,14 +123,9 @@ EOF
       process.exit(1);
     }
   '
+}
 
-  # Reset so if you develop after building you will not be stuck with the wrong
-  # commit (the dev client will use `oss-dev` but the dev server will still use
-  # product.json which will have `stable-$commit`).
-  git checkout product.json
-
-  popd
-
+fix-packaged-vscode() {
   pushd "lib/vscode-reh-web-$VSCODE_TARGET"
   # Make sure Code took the version we set in the environment variable.  Not
   # having a version will break display languages.
@@ -179,6 +160,35 @@ EOF
   copy-bin-script helpers/browser-darwin.sh
   copy-bin-script helpers/browser-linux.sh
   copy-bin-script helpers/browser.cmd
+}
+
+main() {
+  cd "$(dirname "${0}")/../.."
+  source ./ci/lib.sh
+
+  # Embed the code-server commit so that patch-only changes invalidate the
+  # browser cache too.
+  export BUILD_SOURCEVERSION
+  BUILD_SOURCEVERSION=$(git rev-parse HEAD)
+
+  if [[ ! ${VERSION-} ]]; then
+    echo "VERSION not set. Please set before running this script:"
+    echo "VERSION='0.0.0' pnpm run build:vscode"
+    exit 1
+  fi
+
+  local mode=${1-}
+  if (( $# > 1 )) || [[ -n "$mode" && "$mode" != compile && "$mode" != package ]]; then
+    echo "Usage: $0 [compile|package]" >&2
+    exit 1
+  fi
+  if [[ "$mode" != package ]]; then
+    with-patched-product pnpm run gulp core-ci
+  fi
+  if [[ "$mode" != compile ]]; then
+    with-patched-product package-vscode
+    fix-packaged-vscode
+  fi
 }
 
 main "$@"
