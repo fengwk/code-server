@@ -147,7 +147,7 @@ VS Code node test:
 ```bash
 cd lib/vscode
 pnpm run gulp core-ci
-node test/unit/node/index.js --build \
+node test/unit/node/index.ts --build \
   --run out-build/vs/server/test/node/managedViews.test.ts --timeout 30000
 ```
 

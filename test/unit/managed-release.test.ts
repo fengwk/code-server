@@ -223,7 +223,7 @@ describe("managed release", () => {
     assert.ok(core > rootInstall)
     assert.equal(
       commands[core + 1],
-      "node test/unit/node/index.js --build --run out-build/vs/server/test/node/managedViews.test.ts --timeout 30000",
+      "node test/unit/node/index.ts --build --run out-build/vs/server/test/node/managedViews.test.ts --timeout 30000",
     )
     const smoke = job.steps.find(({ name }) => name === "Smoke two workspaces in one server")!
     assert.equal(smoke.if, "matrix.asset == 'linux-amd64'")
@@ -315,8 +315,8 @@ describe("node version contract", () => {
   it("uses the same Node 24 declared by code-server and VS Code", () => {
     const codeServer = fs.readFileSync(path.join(root, ".node-version"), "utf8").trim()
     const vscode = fs.readFileSync(path.join(root, "lib/vscode/.nvmrc"), "utf8").trim()
-    assert.equal(codeServer, "24.22.1")
-    assert.equal(vscode, "24.22.1")
+    assert.equal(codeServer, "24.22.3")
+    assert.equal(vscode, "24.22.3")
     assert.equal(codeServer.startsWith("24."), true)
     assert.equal(vscode.startsWith("24."), true)
   })
