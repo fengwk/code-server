@@ -1116,13 +1116,13 @@ index 72273fb3..6b8c748f 100644
 +	readonly managedViews: ManagedViewTracker;
  }
  
- export async function createServer(address: string | net.AddressInfo | null, args: ServerParsedArgs, REMOTE_DATA_FOLDER: string, agentHostBridgeConnectionToken: string | undefined): Promise<IServerAPI> {
+ export async function createServer(address: string | net.AddressInfo | null, args: ServerParsedArgs, REMOTE_DATA_FOLDER: string): Promise<IServerAPI> {
 @@ -650,7 +709,7 @@ export async function createServer(address: string | net.AddressInfo | null, arg
  	});
  
  	const disposables = new DisposableStore();
--	const { socketServer, instantiationService } = await setupServerServices(connectionToken, args, REMOTE_DATA_FOLDER, agentHostBridgeConnectionToken, disposables);
-+	const { socketServer, instantiationService, managedViews } = await setupServerServices(connectionToken, args, REMOTE_DATA_FOLDER, agentHostBridgeConnectionToken, disposables);
+-	const { socketServer, instantiationService } = await setupServerServices(connectionToken, args, REMOTE_DATA_FOLDER, disposables);
++	const { socketServer, instantiationService, managedViews } = await setupServerServices(connectionToken, args, REMOTE_DATA_FOLDER, disposables);
  
  	// Set the unexpected error handler after the services have been initialized, to avoid having
  	// the telemetry service overwrite our handler
@@ -1409,10 +1409,10 @@ diff --git a/lib/vscode/src/vs/server/node/webClientServer.ts b/lib/vscode/src/v
 index a0391a1b..783954b7 100644
 --- a/lib/vscode/src/vs/server/node/webClientServer.ts
 +++ b/lib/vscode/src/vs/server/node/webClientServer.ts
-@@ -307,9 +307,13 @@ export class WebClientServer {
- 			return Array.isArray(val) ? val[0] : val;
- 		};
- 
+@@ -331,9 +331,13 @@ export class WebClientServer {
+ 	 * Handle HTTP requests for /
+ 	 */
+ 	private async _handleRoot(req: http.IncomingMessage, res: http.ServerResponse, parsedUrl: URL): Promise<void> {
 -		// Prefix routes with basePath for clients
 -		const rootBase = relativeRoot(getOriginalUrl(req))
 -		const vscodeBase = relativePath(getOriginalUrl(req))
@@ -1420,12 +1420,12 @@ index a0391a1b..783954b7 100644
 +		// router has already verified the view binding and strips the view prefix
 +		// from the request; relative URLs keep every emitted resource under the
 +		// current view path without trusting Referer.
-+		const managedView = getFirstHeader('x-kk-managed-view') === '1';
++		const managedView = this._getFirstHeader(req, 'x-kk-managed-view') === '1';
 +		const rootBase = managedView ? '.' : relativeRoot(getOriginalUrl(req))
 +		const vscodeBase = managedView ? '.' : relativePath(getOriginalUrl(req))
- 		const forwardedPrefix = getFirstHeader('x-forwarded-prefix');
- 		const basePath = vscodeBase || (forwardedPrefix && isSafeBasePath(forwardedPrefix) ? forwardedPrefix : this._basePath);
+ 		const basePath = vscodeBase || this._getEffectiveBasePath(req);
  
+ 		const queryConnectionTokens = parsedUrl.searchParams.getAll(connectionTokenQueryName);
 diff --git a/lib/vscode/src/vs/server/test/node/managedViews.test.ts b/lib/vscode/src/vs/server/test/node/managedViews.test.ts
 new file mode 100644
 index 00000000..cbaf8327

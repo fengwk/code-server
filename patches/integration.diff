@@ -138,8 +138,8 @@ Index: code-server/lib/vscode/src/vs/base/common/processes.ts
  	];
  	const envKeys = Object.keys(env);
  	envKeys
-@@ -125,6 +127,22 @@ export function sanitizeProcessEnvironment(env: IProcessEnvironment, ...preserve
- 		});
+@@ -145,6 +147,22 @@ export function sanitizeProcessEnvironment(env: IProcessEnvironment, ...preserve
+ 	restoreSnapExportedVariables(env);
  }
  
 +const kkStudioTerminalControlVariables = new Set<string>([

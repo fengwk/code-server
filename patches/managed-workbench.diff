@@ -38,7 +38,7 @@ diff --git a/lib/vscode/src/vs/workbench/contrib/files/browser/files.ts b/lib/vs
 index c6ba54c..f383408 100644
 --- a/lib/vscode/src/vs/workbench/contrib/files/browser/files.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/files/browser/files.ts
-@@ -33,7 +33,7 @@ export interface IExplorerService {
+@@ -34,7 +34,7 @@ export interface IExplorerService {
  	isEditable(stat: ExplorerItem | undefined): boolean;
  	findClosest(resource: URI): ExplorerItem | null;
  	findClosestRoot(resource: URI): ExplorerItem | null;
@@ -46,15 +46,15 @@ index c6ba54c..f383408 100644
 +	refresh(reveal?: boolean): Promise<void>;
  	setToCopy(stats: ExplorerItem[], cut: boolean): Promise<void>;
  	isCut(stat: ExplorerItem): boolean;
- 	applyBulkEdit(edit: ResourceFileEdit[], options: { undoLabel: string; progressLabel: string; confirmBeforeUndo?: boolean; progressLocation?: ProgressLocation.Explorer | ProgressLocation.Window }): Promise<void>;
+ 
 diff --git a/lib/vscode/src/vs/workbench/contrib/files/browser/views/explorerView.ts b/lib/vscode/src/vs/workbench/contrib/files/browser/views/explorerView.ts
 index cf95db6..f7d7abb 100644
 --- a/lib/vscode/src/vs/workbench/contrib/files/browser/views/explorerView.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/files/browser/views/explorerView.ts
-@@ -56,6 +56,7 @@ import { AbstractTreePart } from '../../../../../base/browser/ui/tree/abstractTree.js';
- import { IHoverService } from '../../../../../platform/hover/browser/hover.js';
+@@ -58,6 +58,7 @@ import { IHoverService } from '../../../../../platform/hover/browser/hover.js';
  import { IAccessibilityService } from '../../../../../platform/accessibility/common/accessibility.js';
  import { IEnvironmentService } from '../../../../../platform/environment/common/environment.js';
+ import { IAgentsModeService } from '../../../../services/agentsMode/common/agentsMode.js';
 +import { CommandsRegistry } from '../../../../../platform/commands/common/commands.js';
  
  
