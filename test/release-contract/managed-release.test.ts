@@ -50,11 +50,11 @@ describe("managed release", () => {
 
   // Dispatch packaging and publishing must agree on the candidate version,
   // and the source metadata keeps the upstream code-server tag separate.
-  it("targets the 4.149.0-kk.1 candidate without replacing the previous tag", () => {
-    assert.deepEqual(config.env, { VERSION: "4.149.0-kk.1", UPSTREAM_TAG: "v4.149.0" })
-    assert.equal(workflow.match(/4\.149\.0-kk\.1/g)?.length, 1)
+  it("targets the 4.149.0-kk.2 candidate without replacing the previous tag", () => {
+    assert.deepEqual(config.env, { VERSION: "4.149.0-kk.2", UPSTREAM_TAG: "v4.149.0" })
+    assert.equal(workflow.match(/4\.149\.0-kk\.2/g)?.length, 1)
     assert.equal(workflow.match(/v4\.149\.0/g)?.length, 1)
-    assert.doesNotMatch(workflow, /4\.146\.0/)
+    assert.doesNotMatch(workflow, /4\.146\.0|kk\.1\b/)
     assert.ok(workflow.includes('--arg upstreamTag "$UPSTREAM_TAG"'))
     assert.ok(workflow.includes('tag="v$VERSION"'))
   })

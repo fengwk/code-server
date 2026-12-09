@@ -132,7 +132,7 @@ nvm use
   CI=1 pnpm install --frozen-lockfile
 )
 CI=1 SKIP_SUBMODULE_DEPS=1 pnpm install --frozen-lockfile
-export VERSION=4.149.0-kk.1
+export VERSION=4.149.0-kk.2
 pnpm run build
 pnpm run build:vscode
 KEEP_MODULES=1 pnpm run release
@@ -180,7 +180,7 @@ Linux AMD64 also runs the managed workspace, managed view, and storage smoke tes
 against its packaged build; a smoke failure uploads Playwright results for that
 run attempt.
 
-To release `v4.149.0-kk.1`, first confirm the commit at the tip of `kk-studio`
+To release `v4.149.0-kk.2`, first confirm the commit at the tip of `kk-studio`
 has a successful build with all five platform artifacts. Dispatch the same
 workflow on `kk-studio` with `publish=true`. This does not rebuild or wait for an
 in-progress build: it promotes the newest successful build of that exact commit
@@ -190,11 +190,11 @@ A tag push does not trigger the workflow.
 Expected assets per target:
 
 ```text
-code-server-4.149.0-kk.1-linux-amd64.tar.gz
-code-server-4.149.0-kk.1-linux-arm64.tar.gz
-code-server-4.149.0-kk.1-windows-amd64.tar.gz
-code-server-4.149.0-kk.1-macos-amd64.tar.gz
-code-server-4.149.0-kk.1-macos-arm64.tar.gz
+code-server-4.149.0-kk.2-linux-amd64.tar.gz
+code-server-4.149.0-kk.2-linux-arm64.tar.gz
+code-server-4.149.0-kk.2-windows-amd64.tar.gz
+code-server-4.149.0-kk.2-macos-amd64.tar.gz
+code-server-4.149.0-kk.2-macos-arm64.tar.gz
 ```
 
 Each archive has a `.sha256` file and a `-source.json` file. Before publishing,

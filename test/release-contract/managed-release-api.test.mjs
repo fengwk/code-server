@@ -74,7 +74,7 @@ const artifacts = (id) => `/repos/${repo}/actions/runs/${id}/artifacts?per_page=
 const successful = (id) => ({ id, head_sha: sha, status: "completed", conclusion: "success" })
 const next = { headers: { link: '<https://api.example.test/next>; rel="next"' } }
 const names = ["linux-amd64", "linux-arm64", "windows-amd64", "macos-amd64", "macos-arm64"].map(
-  (target) => `code-server-4.149.0-kk.1-${target}`,
+  (target) => `code-server-4.149.0-kk.2-${target}`,
 )
 const packages = names.map((name, index) => ({ id: index + 1, name, expired: false }))
 
