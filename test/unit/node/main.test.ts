@@ -21,7 +21,7 @@ jest.mock("@coder/logger", () => ({
     named: jest.fn(),
     level: 0,
   },
-  field: jest.fn(),
+  field: jest.fn((identifier, value) => ({ identifier, value })),
   Level: {
     Trace: 0,
     Debug: 1,
@@ -67,6 +67,47 @@ describe("main", () => {
   })
 
   describe("runCodeServer", () => {
+    it("does not write custom gallery credentials to debug logs", async () => {
+      const previousGallery = process.env.EXTENSIONS_GALLERY
+      const marker = "test-gallery-secret-marker"
+      const cliArgs = parse([
+        `--config=${path.join(tempDir, "config.yaml")}`,
+        `--user-data-dir=${tempDir}`,
+        "--bind-addr=localhost:0",
+        "--log=debug",
+        "--auth=none",
+      ])
+      const args = await setDefaults(cliArgs)
+      jest.doMock("../../../src/node/app", () => ({
+        createApp: jest.fn().mockResolvedValue(mockServer),
+        ensureAddress: jest.fn().mockReturnValue(new URL("http://localhost:8080")),
+      }))
+      jest.doMock("../../../src/node/routes", () => ({
+        register: jest.fn().mockResolvedValue({ disposeRoutes: jest.fn() }),
+      }))
+
+      try {
+        process.env.EXTENSIONS_GALLERY = JSON.stringify({
+          serviceUrl: "https://gallery.example.test",
+          resourceUrlTemplate: "https://gallery.example.test/{publisher}/{name}",
+          authorizationHeaderToken: `Bearer ${marker}`,
+        })
+        const mainModule = await import("../../../src/node/main")
+        const result = await mainModule.runCodeServer(args)
+        await result.dispose()
+        const { info, debug } = jest.requireMock("@coder/logger").logger
+        expect(info).toHaveBeenCalledWith("Using custom extensions gallery")
+        // The gallery must be visible in the startup log without its authorization data.
+        expect(JSON.stringify([...info.mock.calls, ...debug.mock.calls])).not.toContain(marker)
+      } finally {
+        if (previousGallery === undefined) {
+          delete process.env.EXTENSIONS_GALLERY
+        } else {
+          process.env.EXTENSIONS_GALLERY = previousGallery
+        }
+      }
+    })
+
     it("should load custom strings when i18n flag is provided", async () => {
       // Create a test custom strings file
       const customStringsFile = path.join(tempDir, "custom-strings.json")

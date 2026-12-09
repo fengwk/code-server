@@ -227,6 +227,10 @@ export class ParentProcess extends Process {
 
   private child?: cp.ChildProcess
   private started?: Promise<void>
+  private relaunching: Promise<void> = Promise.resolve()
+  private relaunchAttempt = 0
+  private shuttingDown = false
+  private readonly stoppingChildren = new WeakSet<cp.ChildProcess>()
   private readonly logStdoutStream: rfs.RotatingFileStream
   private readonly logStderrStream: rfs.RotatingFileStream
 
@@ -256,7 +260,10 @@ export class ParentProcess extends Process {
     this.logStdoutStream = rfs.createStream("code-server-stdout.log", opts)
     this.logStderrStream = rfs.createStream("code-server-stderr.log", opts)
 
-    this.onDispose(() => this.disposeChild())
+    this.onDispose(() => {
+      this.shuttingDown = true
+      return this.disposeChild()
+    })
 
     this.onChildMessage((message) => {
       switch (message.type) {
@@ -273,26 +280,56 @@ export class ParentProcess extends Process {
   }
 
   private async disposeChild(): Promise<void> {
-    this.started = undefined
-    if (this.child) {
-      const child = this.child
-      child.removeAllListeners()
-      child.kill()
-      // Wait for the child to exit otherwise its output will be lost which can
-      // be especially problematic if you're trying to debug why cleanup failed.
-      await new Promise((r) => child!.on("exit", r))
+    const child = this.child
+    if (child) {
+      // Keep handshake/error listeners installed until the child has exited.
+      // This lets a pending handshake reject instead of hanging on a timeout.
+      await new Promise<void>((resolve) => {
+        if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
+          resolve()
+          return
+        }
+        child.once("exit", () => resolve())
+        if (!this.stoppingChildren.has(child)) {
+          this.stoppingChildren.add(child)
+          child.kill()
+        }
+      })
+      if (this.child === child) {
+        this.child = undefined
+      }
     }
   }
 
-  private async relaunch(): Promise<void> {
-    this.disposeChild()
-    try {
-      this.started = this._start()
-      await this.started
-    } catch (error: any) {
-      this.logger.error(error.message)
-      this.exit(typeof error.code === "number" ? error.code : 1)
+  private relaunch(): Promise<void> {
+    if (!this.args || this.shuttingDown) {
+      return Promise.resolve()
     }
+    const attempt = ++this.relaunchAttempt
+    this.relaunching = this.relaunching
+      .then(async () => {
+        // Collapse requests superseded while waiting for an earlier transition.
+        if (!this.isCurrentAttempt(attempt)) {
+          return
+        }
+        await this.disposeChild()
+        if (!this.isCurrentAttempt(attempt)) {
+          return
+        }
+        this.started = this._start(attempt)
+        await this.started
+      })
+      .catch((error) => {
+        if (this.isCurrentAttempt(attempt)) {
+          this.logger.error(error instanceof Error ? error.message : String(error))
+          this.exit(typeof error?.code === "number" ? error.code : 1)
+        }
+      })
+    return this.relaunching
+  }
+
+  private isCurrentAttempt(attempt: number): boolean {
+    return !this.shuttingDown && attempt === this.relaunchAttempt
   }
 
   public start(args: DefaultedArgs): Promise<void> {
@@ -303,12 +340,14 @@ export class ParentProcess extends Process {
     // Store for relaunches.
     this.args = args
     if (!this.started) {
-      this.started = this._start()
+      this.started = this._start(this.relaunchAttempt)
+      // Queue relaunches behind the initial handshake, but let the caller handle its failure.
+      this.relaunching = this.started.catch(() => undefined)
     }
     return this.started
   }
 
-  private async _start(): Promise<void> {
+  private async _start(attempt: number): Promise<void> {
     const child = this.spawn()
     this.child = child
 
@@ -331,8 +370,10 @@ export class ParentProcess extends Process {
     await this.handshake(child)
 
     child.once("exit", (code) => {
-      this.logger.debug(`inner process ${child.pid} exited unexpectedly`)
-      this.exit(code || 0)
+      if (this.isCurrentAttempt(attempt)) {
+        this.logger.debug(`inner process ${child.pid} exited unexpectedly`)
+        this.exit(code || 0)
+      }
     })
   }
 

@@ -109,8 +109,8 @@ jobs:
 
       - name: Check the release pipeline contract
         run: |
-          node --experimental-strip-types --test test/unit/managed-release.test.ts
-          node --test test/unit/managed-release-api.test.mjs
+          node --experimental-strip-types --test test/release-contract/managed-release.test.ts
+          node --test test/release-contract/managed-release-api.test.mjs
 
       - name: Compile VS Code once
         env:
@@ -308,12 +308,28 @@ jobs:
             const release = path.resolve(root, "release");
             const binary = path.resolve(release, "lib", process.env.OS === "windows" ? "node.exe" : "node");
             if (!fs.existsSync(binary)) throw new Error(`bundled Node is missing: ${binary}`);
+            const sourcePackage = JSON.parse(fs.readFileSync(path.join(root, "lib", "vscode", "remote", "package.json"), "utf8"));
+            const nativeBuildTarget = sourcePackage.nativeBuild?.target;
+            if (typeof nativeBuildTarget !== "string" || !nativeBuildTarget) {
+              throw new Error("VS Code nativeBuild.target is missing");
+            }
+            const expectedNode = `v${nativeBuildTarget}`;
             const version = spawnSync(binary, ["--version"], { encoding: "utf8" });
             const bundledNode = String(version.stdout).trim();
-            if (version.status !== 0 || !bundledNode.startsWith("v24.")) {
-              throw new Error(`bundled runtime is not Node 24: ${version.stdout || version.stderr}`);
+            if (version.status !== 0 || bundledNode !== expectedNode) {
+              throw new Error(`bundled Node ${bundledNode || version.stderr} does not match nativeBuild.target ${expectedNode}`);
             }
-            const target = `${process.platform}-${process.arch}`;
+            const platformByOs = { linux: "linux", windows: "win32", macos: "darwin" };
+            const archByReleaseArch = { amd64: "x64", arm64: "arm64" };
+            const expectedTarget = `${platformByOs[process.env.OS]}-${archByReleaseArch[process.env.ARCH]}`;
+            if (expectedTarget !== process.env.VSCODE_TARGET) {
+              throw new Error(`release platform ${process.env.OS}-${process.env.ARCH} maps to ${expectedTarget}, not ${process.env.VSCODE_TARGET}`);
+            }
+            const bundledTarget = spawnSync(binary, ["-p", "`${process.platform}-${process.arch}`"], { encoding: "utf8" });
+            const target = String(bundledTarget.stdout).trim();
+            if (bundledTarget.status !== 0 || target !== expectedTarget) {
+              throw new Error(`bundled Node target ${target || bundledTarget.stderr} does not match release platform ${expectedTarget}`);
+            }
             // deviceid builds an inert Windows target on Unix; its storage entry
             // point only loads this binding on Windows.
             if (process.platform !== "win32") {
@@ -348,14 +364,16 @@ jobs:
               const loaded = spawnSync(binary, ["-e", `require(${JSON.stringify(native)})`], { encoding: "utf8" });
               if (loaded.status !== 0) throw new Error(`native module failed to load: ${native}\n${loaded.stderr}`);
             }
-            fs.writeFileSync(path.join(release, "source.json"), JSON.stringify({ bundledNode, os: process.env.OS, arch: process.env.ARCH, target }));
+            fs.writeFileSync(path.join(release, "source.json"), JSON.stringify({ bundledNode, nativeBuildTarget, os: process.env.OS, arch: process.env.ARCH, target }));
           '
           pnpm run package
 
       - name: Record source metadata
         run: |
           set -euo pipefail
-          bundled=$(jq -r .bundledNode release/source.json)
+          bundled=$(jq -er .bundledNode release/source.json)
+          native_target=$(jq -er .nativeBuildTarget release/source.json)
+          bundled_target=$(jq -er .target release/source.json)
           jq -n \
             --arg upstreamTag "$UPSTREAM_TAG" \
             --arg forkCommit "$(git rev-parse HEAD)" \
@@ -363,9 +381,11 @@ jobs:
             --arg buildNode "$CODE_SERVER_NODE" \
             --arg vscodeNode "$VSCODE_NODE" \
             --arg bundledNode "$bundled" \
+            --arg nativeBuildTarget "$native_target" \
+            --arg target "$bundled_target" \
             --arg os "$OS" \
             --arg arch "$ARCH" \
-            '{upstreamTag:$upstreamTag, forkCommit:$forkCommit, submoduleCommit:$submoduleCommit, buildNode:$buildNode, vscodeNode:$vscodeNode, bundledNode:$bundledNode, os:$os, arch:$arch}' \
+            '{upstreamTag:$upstreamTag, forkCommit:$forkCommit, submoduleCommit:$submoduleCommit, buildNode:$buildNode, vscodeNode:$vscodeNode, nativeBuildTarget:$nativeBuildTarget, bundledNode:$bundledNode, target:$target, os:$os, arch:$arch}' \
             > "release-packages/code-server-$VERSION-$OS-$ARCH-source.json"
 
       - name: Smoke two workspaces in one server
@@ -399,6 +419,8 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          submodules: true
       - *node
       - name: Find the newest successful build for this commit
         id: candidate
@@ -423,6 +445,10 @@ jobs:
           gitlink=$(git ls-tree "$GITHUB_SHA" -- lib/vscode)
           read -r mode type submodule _ <<< "$gitlink"
           [[ "$mode $type" == '160000 commit' && -n "$submodule" ]]
+          [[ "$(git -C lib/vscode rev-parse HEAD)" == "$submodule" ]]
+          build_node=$(tr -d '[:space:]' < .node-version)
+          vscode_node=$(tr -d '[:space:]' < lib/vscode/.nvmrc)
+          native_target=$(jq -er '.nativeBuild.target | select(type == "string" and length > 0)' lib/vscode/remote/package.json)
 
           shopt -s dotglob nullglob
           assets=()
@@ -448,15 +474,32 @@ jobs:
               exit 1
             fi
             (cd "$dir" && sha256sum --check --strict "$archive.sha256")
-            jq -es --arg fork "$GITHUB_SHA" --arg submodule "$submodule" \
-              'length == 1 and (.[0] | .forkCommit == $fork and .submoduleCommit == $submodule)' "$dir/$base-source.json"
+            case "$target" in
+              linux-amd64) expected_os=linux expected_arch=amd64 expected_target=linux-x64 ;;
+              linux-arm64) expected_os=linux expected_arch=arm64 expected_target=linux-arm64 ;;
+              windows-amd64) expected_os=windows expected_arch=amd64 expected_target=win32-x64 ;;
+              macos-amd64) expected_os=macos expected_arch=amd64 expected_target=darwin-x64 ;;
+              macos-arm64) expected_os=macos expected_arch=arm64 expected_target=darwin-arm64 ;;
+              *) echo "unknown platform target: $target" >&2; exit 1 ;;
+            esac
+            jq -es --arg upstreamTag "$UPSTREAM_TAG" --arg fork "$GITHUB_SHA" --arg submodule "$submodule" \
+              --arg buildNode "$build_node" --arg vscodeNode "$vscode_node" \
+              --arg nativeBuildTarget "$native_target" --arg bundledNode "v$native_target" \
+              --arg os "$expected_os" --arg arch "$expected_arch" --arg target "$expected_target" \
+              'length == 1 and (.[0] | .forkCommit == $fork and .submoduleCommit == $submodule and .upstreamTag == $upstreamTag and .buildNode == $buildNode and .vscodeNode == $vscodeNode and .nativeBuildTarget == $nativeBuildTarget and .bundledNode == $bundledNode and .os == $os and .arch == $arch and .target == $target)' \
+              "$dir/$base-source.json"
           done
 
           # An earlier attempt may have pushed the tag and then failed before the
-          # release existed. Reuse that tag only when it names this exact commit.
+          # release existed. Reuse only an annotated tag naming this exact commit.
           remote_tag=$(git ls-remote --refs origin "refs/tags/$tag")
           if [[ -n "$remote_tag" ]]; then
             git fetch --quiet --no-tags origin "refs/tags/$tag:refs/tags/$tag"
+            tag_type=$(git cat-file -t "refs/tags/$tag")
+            if [[ "$tag_type" != tag ]]; then
+              echo "existing tag $tag is lightweight, not annotated" >&2
+              exit 1
+            fi
             tagged=$(git rev-parse "refs/tags/$tag^{commit}")
             if [[ "$tagged" != "$GITHUB_SHA" ]]; then
               echo "tag $tag already names $tagged and will not be replaced" >&2

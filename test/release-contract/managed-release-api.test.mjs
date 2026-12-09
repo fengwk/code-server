@@ -69,15 +69,16 @@ test("does not mistake an API error for jobs that are still queued", async () =>
 })
 
 const sha = "a".repeat(40)
-const runs = `/repos/${repo}/actions/workflows/managed-release.yml/runs?head_sha=${sha}&status=success&per_page=100&page=`
+const runs = `/repos/${repo}/actions/workflows/managed-release.yml/runs?head_sha=${sha}&per_page=100&page=`
 const artifacts = (id) => `/repos/${repo}/actions/runs/${id}/artifacts?per_page=100&page=1`
-const successful = (id) => ({ id, head_sha: sha, conclusion: "success" })
+const successful = (id) => ({ id, head_sha: sha, status: "completed", conclusion: "success" })
 const next = { headers: { link: '<https://api.example.test/next>; rel="next"' } }
 const names = ["linux-amd64", "linux-arm64", "windows-amd64", "macos-amd64", "macos-arm64"].map(
   (target) => `code-server-4.149.0-kk.1-${target}`,
 )
 const packages = names.map((name, index) => ({ id: index + 1, name, expired: false }))
 
+// Query by SHA and workflow only: GitHub's success index can lag the run itself.
 // Ignore unrelated runs and incomplete or expired builds; exact artifact IDs
 // identify all five packages without a wildcard download.
 test("selects the newest successful same-commit run with every unexpired platform artifact", async () => {
@@ -89,6 +90,7 @@ test("selects the newest successful same-commit run with every unexpired platfor
           workflow_runs: [
             { ...successful(46), head_sha: "b".repeat(40) },
             { ...successful(45), conclusion: "failure" },
+            { ...successful(47), status: "in_progress" },
             successful(44),
             successful(43),
           ],

@@ -39,9 +39,10 @@ export function releaseApi({ apiUrl, repo, token, fetch: fetchImpl = globalThis.
     async findBuild(sha, names, signal = AbortSignal.timeout(2 * 60_000)) {
       // The workflow runs API lists the newest run first. Successful publish-only
       // runs and runs whose packages have expired won't have the full set.
-      const runs = `workflows/managed-release.yml/runs?head_sha=${encodeURIComponent(sha)}&status=success`
+      // Check completion locally because the success index can lag behind the run.
+      const runs = `workflows/managed-release.yml/runs?head_sha=${encodeURIComponent(sha)}`
       for await (const run of list(runs, "workflow_runs", signal)) {
-        if (run.head_sha !== sha || run.conclusion !== "success") continue
+        if (run.head_sha !== sha || run.status !== "completed" || run.conclusion !== "success") continue
         const artifacts = new Map()
         for await (const artifact of list(`runs/${run.id}/artifacts`, "artifacts", signal)) {
           if (!artifact.expired && names.includes(artifact.name)) artifacts.set(artifact.name, artifact.id)
