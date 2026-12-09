@@ -70,7 +70,7 @@ index e63de4e5..9a633ca0 100644
 +	bindingEpoch?: string;
  }
 diff --git a/lib/vscode/src/vs/server/node/extensionHostConnection.ts b/lib/vscode/src/vs/server/node/extensionHostConnection.ts
-index 06d614be..7c7d76c1 100644
+index 06d614be..233016bd 100644
 --- a/lib/vscode/src/vs/server/node/extensionHostConnection.ts
 +++ b/lib/vscode/src/vs/server/node/extensionHostConnection.ts
 @@ -22,6 +22,7 @@ import { getNLSConfiguration } from './remoteLanguagePacks.js';
@@ -81,7 +81,21 @@ index 06d614be..7c7d76c1 100644
  
  export async function buildUserEnvironment(startParamsEnv: { [key: string]: string | null } = {}, withUserShellEnvironment: boolean, language: string, environmentService: IServerEnvironmentService, logService: ILogService, configurationService: IConfigurationService): Promise<IProcessEnvironment> {
  	const nlsConfig = await getNLSConfiguration(language, environmentService.userDataPath);
-@@ -115,6 +116,14 @@ export class ExtensionHostConnection extends Disposable {
+@@ -46,6 +47,13 @@ export async function buildUserEnvironment(startParamsEnv: { [key: string]: string | null } = {}, withUserShellEnvironment: boolean, language: string, environmentService: IServerEnvironmentService, logService: ILogService, configurationService: IConfigurationService): Promise<IProcessEnvironment> {
+ 		VSCODE_NLS_CONFIG: JSON.stringify(nlsConfig)
+ 	};
+ 
++	// Management requests are made by the daemon, not its bridge extension.
++	for (const key of Object.keys(env)) {
++		if (key.toUpperCase() === 'KK_STUDIO_IDE_MANAGEMENT_TOKEN') {
++			delete env[key];
++		}
++	}
++
+ 	const binFolder = environmentService.isBuilt ? join(environmentService.appRoot, 'bin') : join(environmentService.appRoot, 'resources', 'server', 'bin-dev');
+ 	const remoteCliBinFolder = join(binFolder, 'remote-cli'); // contains the `code` command that can talk to the remote server
+ 
+@@ -115,6 +123,14 @@ export class ExtensionHostConnection extends Disposable {
  	private _remoteAddress: string;
  	private _extensionHostProcess: cp.ChildProcess | null;
  	private _connectionData: ConnectionData | null;
@@ -96,7 +110,7 @@ index 06d614be..7c7d76c1 100644
  
  	constructor(
  		private readonly _reconnectionToken: string,
-@@ -127,6 +136,7 @@ export class ExtensionHostConnection extends Disposable {
+@@ -127,6 +143,7 @@ export class ExtensionHostConnection extends Disposable {
  		@IConfigurationService private readonly _configurationService: IConfigurationService
  	) {
  		super();
@@ -104,7 +118,7 @@ index 06d614be..7c7d76c1 100644
  		this._canSendSocket = (!isWindows || !this._environmentService.args['socket-path']);
  		this._disposed = false;
  		this._remoteAddress = remoteAddress;
-@@ -139,6 +149,43 @@ export class ExtensionHostConnection extends Disposable {
+@@ -139,6 +156,43 @@ export class ExtensionHostConnection extends Disposable {
  		this._log(`New connection established.`);
  	}
  
@@ -148,7 +162,7 @@ index 06d614be..7c7d76c1 100644
  	override dispose(): void {
  		this._cleanResources();
  		super.dispose();
-@@ -237,14 +284,59 @@ export class ExtensionHostConnection extends Disposable {
+@@ -237,14 +291,59 @@ export class ExtensionHostConnection extends Disposable {
  			this._connectionData.socket.end();
  			this._connectionData = null;
  		}
@@ -212,7 +226,7 @@ index 06d614be..7c7d76c1 100644
  		try {
  			let execArgv: string[] = process.execArgv ? process.execArgv.filter(a => !/^--inspect(-brk)?=/.test(a)) : [];
  			// eslint-disable-next-line local/code-no-any-casts, @typescript-eslint/no-explicit-any
-@@ -260,6 +352,8 @@ export class ExtensionHostConnection extends Disposable {
+@@ -260,6 +359,8 @@ export class ExtensionHostConnection extends Disposable {
  			const env = await buildUserEnvironment(startParams.env, true, startParams.language, this._environmentService, this._logService, this._configurationService);
  			removeDangerousEnvVariables(env);
 +			// Renderer env is untrusted; only the verified request binding identifies a managed host.
@@ -221,7 +235,7 @@ index 06d614be..7c7d76c1 100644
  			let extHostNamedPipeServer: net.Server | null;
  
  			if (this._canSendSocket) {
-@@ -280,6 +374,12 @@ export class ExtensionHostConnection extends Disposable {
+@@ -280,6 +381,12 @@ export class ExtensionHostConnection extends Disposable {
  			// Refs https://github.com/microsoft/vscode/issues/189805
  			opts.execArgv.unshift('--dns-result-order=ipv4first');
  
@@ -234,7 +248,7 @@ index 06d614be..7c7d76c1 100644
  			// Run Extension Host as fork of current process
  			const args = ['--type=extensionHost', `--transformURIs`];
  			const useHostProxy = this._environmentService.args['use-host-proxy'];
-@@ -289,8 +389,25 @@ export class ExtensionHostConnection extends Disposable {
+@@ -289,8 +396,25 @@ export class ExtensionHostConnection extends Disposable {
  			}
  			this._extensionHostProcess = cp.fork(FileAccess.asFileUri('bootstrap-fork').fsPath, args, opts);
  			const pid = this._extensionHostProcess.pid;
@@ -260,7 +274,7 @@ index 06d614be..7c7d76c1 100644
  			// Catch all output coming from the extension host process
  			this._extensionHostProcess.stdout!.setEncoding('utf8');
  			this._extensionHostProcess.stderr!.setEncoding('utf8');
-@@ -332,6 +449,13 @@ export class ExtensionHostConnection extends Disposable {
+@@ -332,6 +456,13 @@ export class ExtensionHostConnection extends Disposable {
  			this._logError(`Failed to start extension host process`);
  			this._logService.error(error);
  			this._cleanResources();
@@ -1428,10 +1442,10 @@ index a0391a1b..783954b7 100644
  		const queryConnectionTokens = parsedUrl.searchParams.getAll(connectionTokenQueryName);
 diff --git a/lib/vscode/src/vs/server/test/node/managedViews.test.ts b/lib/vscode/src/vs/server/test/node/managedViews.test.ts
 new file mode 100644
-index 00000000..cbaf8327
+index 00000000..d7fa896b
 --- /dev/null
 +++ b/lib/vscode/src/vs/server/test/node/managedViews.test.ts
-@@ -0,0 +1,589 @@
+@@ -0,0 +1,601 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
@@ -1677,7 +1691,7 @@ index 00000000..cbaf8327
 +		fs.rmSync(root, { recursive: true, force: true });
 +	});
 +
-+	test('keeps the bridge secret in the extension host environment', async () => {
++	test('keeps the bridge token but strips the inherited management token', async () => {
 +		const environmentService = {
 +			args: { 'force-disable-user-env': true },
 +			userDataPath: root,
@@ -1685,15 +1699,27 @@ index 00000000..cbaf8327
 +			isBuilt: true,
 +			reconnectionGraceTime: 10800000
 +		} as unknown as IServerEnvironmentService;
-+		const environment = await buildUserEnvironment(
-+			{ KK_STUDIO_IDE_BRIDGE_TOKEN: 'extension-secret' },
-+			false,
-+			'en',
-+			environmentService,
-+			new NullLogService(),
-+			{ getValue: () => undefined } as unknown as IConfigurationService
-+		);
-+		assert.strictEqual(environment.KK_STUDIO_IDE_BRIDGE_TOKEN, 'extension-secret');
++		const previousToken = process.env.KK_STUDIO_IDE_MANAGEMENT_TOKEN;
++		process.env.KK_STUDIO_IDE_MANAGEMENT_TOKEN = 'test-management-marker';
++		try {
++			const environment = await buildUserEnvironment(
++				{ KK_STUDIO_IDE_BRIDGE_TOKEN: 'extension-secret' },
++				false,
++				'en',
++				environmentService,
++				new NullLogService(),
++				{ getValue: () => undefined } as unknown as IConfigurationService
++			);
++			assert.strictEqual(environment.KK_STUDIO_IDE_BRIDGE_TOKEN, 'extension-secret');
++			// The inherited daemon credential must not cross the extension-host boundary.
++			assert.ok(!Object.hasOwn(environment, 'KK_STUDIO_IDE_MANAGEMENT_TOKEN'));
++		} finally {
++			if (previousToken === undefined) {
++				delete process.env.KK_STUDIO_IDE_MANAGEMENT_TOKEN;
++			} else {
++				process.env.KK_STUDIO_IDE_MANAGEMENT_TOKEN = previousToken;
++			}
++		}
 +	});
 +
 +	function createConnection(): ExtensionHostConnection {

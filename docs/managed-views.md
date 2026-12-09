@@ -1,8 +1,8 @@
 # Managed views
 
-This fork (`4.149.0-kk.1` candidate) exposes isolated code-server views to
-the KK Studio daemon. A view is a browser workbench bound to one workspace,
-binding epoch, extension host, terminal set and management connection.
+This fork exposes isolated code-server views to the KK Studio daemon. A view
+is a browser workbench bound to one workspace, binding epoch, extension host,
+terminal set and management connection.
 
 ## View traffic
 
@@ -58,7 +58,9 @@ The token comes from `KK_STUDIO_IDE_MANAGEMENT_TOKEN` and is sent as
 `x-kk-studio-management-token`. Management requests are accepted only from an
 exact loopback peer (`127.0.0.1`, `::1` or `::ffff:127.0.0.1`) with a
 constant-time token match. The API is disabled with HTTP 503 when the token is
-not configured. Tokens, request headers and request bodies are never logged.
+not configured. The management token is not passed to extension hosts; they
+retain the separate Studio bridge token. Tokens, request headers and request
+bodies are never logged.
 
 `workspacePath` must canonicalize to an existing `.code-workspace` file. Registering the same view/epoch is idempotent.
 Registering the same view with a higher epoch rebinds it; a lower epoch is
@@ -137,8 +139,8 @@ KEEP_MODULES=1 pnpm run release
 ./test/node_modules/.bin/playwright install chromium
 CODE_SERVER_TEST_ENTRY="$PWD/release" pnpm run test:e2e \
   --project Chromium --retries 0 e2e/managed-workspaces.test.ts e2e/managed-views.test.ts e2e/storage.test.ts
-node --experimental-strip-types --test test/unit/managed-release.test.ts
-node --test test/unit/managed-release-api.test.mjs
+node --experimental-strip-types --test test/release-contract/managed-release.test.ts
+node --test test/release-contract/managed-release-api.test.mjs
 pnpm run test:unit --coverage=false --runInBand test/unit/node/managedViews.test.ts
 ```
 
@@ -172,9 +174,11 @@ on a push to `kk-studio` or a dispatch with `publish=false`. It compiles VS Code
 once on Linux ARM64 and runs the workspace snapshot browser suite there. The five
 native runners install their dependencies in parallel, then use that compiled
 output after the compile job passes. Every platform runs the managed-view node
-suite and verifies native module loading and Copilot exclusion. Linux AMD64 also
-runs the managed workspace, managed view, and storage smoke tests against its
-packaged build; a smoke failure uploads Playwright results for that run attempt.
+suite, checks that the bundled Node reports the exact VS Code runtime version and
+platform architecture, and verifies native module loading and Copilot exclusion.
+Linux AMD64 also runs the managed workspace, managed view, and storage smoke tests
+against its packaged build; a smoke failure uploads Playwright results for that
+run attempt.
 
 To release `v4.149.0-kk.1`, first confirm the commit at the tip of `kk-studio`
 has a successful build with all five platform artifacts. Dispatch the same
@@ -194,9 +198,9 @@ code-server-4.149.0-kk.1-macos-arm64.tar.gz
 ```
 
 Each archive has a `.sha256` file and a `-source.json` file. Before publishing,
-the workflow verifies all 15 files, the archive checksums, and the fork and
-VS Code submodule commits recorded in the source metadata. It refuses an
-existing release or a tag that names another commit, pushes an annotated tag
-for the verified commit (or reuses the tag an interrupted attempt already
-pushed for it), then creates a draft release, uploads the files, and publishes
-the draft.
+the workflow verifies all 15 files and their archive checksums, and checks the
+source metadata against the fork commit, VS Code submodule, Node version pins,
+and platform targets. It refuses to replace an existing release. It pushes an
+annotated tag for the verified commit, or reuses an existing annotated tag only
+if it points to that commit, then creates a draft, uploads the files, and
+publishes the release.

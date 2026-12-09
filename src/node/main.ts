@@ -238,8 +238,8 @@ export const runCodeServer = async (
   }
 
   if (process.env.EXTENSIONS_GALLERY) {
+    // Gallery configuration may include authorization credentials; never persist it in logs.
     logger.info("Using custom extensions gallery")
-    logger.debug(`  - ${process.env.EXTENSIONS_GALLERY}`)
   }
 
   if (args.enable && args.enable.length > 0) {

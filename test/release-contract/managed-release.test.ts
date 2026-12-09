@@ -190,7 +190,9 @@ describe("managed release", () => {
       "sha256sum --check --strict",
       ".forkCommit == $fork and .submoduleCommit == $submodule",
       'git ls-remote --refs origin "refs/tags/$tag"',
-      // A retry may reuse a tag pushed by an earlier attempt, but only for this commit.
+      'tag_type=$(git cat-file -t "refs/tags/$tag")',
+      'if [[ "$tag_type" != tag ]]; then',
+      // A retry may reuse only an annotated tag that still peels to this commit.
       'tagged=$(git rev-parse "refs/tags/$tag^{commit}")',
       'if [[ "$tagged" != "$GITHUB_SHA" ]]; then',
       'gh release view "$tag" --repo "$repo"',
@@ -210,7 +212,9 @@ describe("managed release", () => {
       "submoduleCommit",
       "buildNode",
       "vscodeNode",
+      "nativeBuildTarget",
       "bundledNode",
+      "target",
       "os",
       "arch",
     ]) {
@@ -323,7 +327,7 @@ describe("managed release", () => {
     )
     assert.match(
       step(compile, "Check the release pipeline contract").run!,
-      /--test test\/unit\/managed-release\.test\.ts/,
+      /--test test\/release-contract\/managed-release\.test\.ts/,
     )
     const upload = compile.steps.find(({ uses }) => uses?.startsWith("actions/upload-artifact@"))!
     assert.equal(upload.with?.name, "vscode-compiled")
@@ -362,7 +366,20 @@ describe("managed release", () => {
     assert.equal(order.at(-1)!.with?.["retention-days"], 30)
     const packageBuild = step(packaging, "Build and verify the platform package").run!
     assert.match(packageBuild, /pnpm run build\nci\/build\/build-vscode\.sh package\nKEEP_MODULES=1 pnpm run release/)
-    assert.match(packageBuild, /bundledNode\.startsWith\("v24\."\)/)
+    // A matching build Node major or runner architecture is not evidence of the packaged runtime.
+    assert.ok(packageBuild.includes("bundledNode !== expectedNode"))
+    assert.ok(packageBuild.includes("sourcePackage.nativeBuild?.target"))
+    assert.ok(packageBuild.includes('spawnSync(binary, ["-p", "`${process.platform}-${process.arch}`"]'))
+    assert.ok(packageBuild.includes("target !== expectedTarget"))
+    assert.ok(packageBuild.includes("expectedTarget !== process.env.VSCODE_TARGET"))
+    const publishCheckout = publish.steps.find(({ uses }) => uses?.startsWith("actions/checkout@"))!
+    assert.equal(publishCheckout.with?.submodules, true)
+    const publishGate = step(publish, "Publish without replacing an existing release or asset").run!
+    assert.ok(publishGate.includes("native_target=$(jq -er"))
+    assert.ok(publishGate.includes("git -C lib/vscode rev-parse HEAD"))
+    assert.ok(publishGate.includes("expected_target=darwin-arm64"))
+    assert.ok(publishGate.includes(".nativeBuildTarget == $nativeBuildTarget"))
+    assert.ok(publishGate.includes(".target == $target"))
   })
 
   // Search uses the universal package API, not the build-only ripgrep layout.
@@ -426,7 +443,7 @@ describe("copilot source exclusion", () => {
   // compile and archive tasks must not run in the source build.
   it("removes the dedicated copilot compile and packaging tasks", () => {
     assert.equal(build.match(/pnpm run gulp core-ci/g)?.length, 1)
-    assert.doesNotMatch(build, /compile-copilot-extension-full-build/)
+    assert.doesNotMatch(build, /compile-copilot-extension-build/)
     assert.match(build, /extensions\/copilot/)
     assert.doesNotMatch(reh, /compileCopilotExtensionBuildTask/)
     assert.doesNotMatch(reh, /prepareCopilotRipgrepShim/)
