@@ -111,6 +111,7 @@ jobs:
         run: |
           node --experimental-strip-types --test test/release-contract/managed-release.test.ts
           node --test test/release-contract/managed-release-api.test.mjs
+          node --experimental-transform-types --test test/release-contract/studio-socket.test.mjs
 
       - name: Compile VS Code once
         env:

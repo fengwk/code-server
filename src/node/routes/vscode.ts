@@ -10,9 +10,9 @@ import { logError } from "../../common/util"
 import { CodeArgs, toCodeArgs } from "../cli"
 import { isDevMode, vsRootPath } from "../constants"
 import { authenticated, ensureAuthenticated, ensureOrigin, redirect, replaceTemplates, self } from "../http"
+import type { ManagedViewRuntime } from "../managedViews"
 import { SocketProxyProvider } from "../socket"
 import { isFile } from "../util"
-import type { ManagedViewRuntime } from "../managedViews"
 import { type WebsocketRequest, Router as WsRouter } from "../wsRouter"
 
 export const router = express.Router()
@@ -178,8 +178,7 @@ router.get("/", ensureVSCodeLoaded, async (req, res, next) => {
   next()
 })
 
-export const manifestHandler = async (req: express.Request, res: express.Response): Promise<void> => {
-  const managedView = req.headers["x-kk-managed-view"] === "1"
+const manifestHandler = async (req: express.Request, res: express.Response): Promise<void> => {
   res.writeHead(200, { "Content-Type": "application/manifest+json" })
 
   res.end(
@@ -213,7 +212,6 @@ export const manifestHandler = async (req: express.Request, res: express.Respons
         null,
         2,
       ),
-      managedView ? { base: ".", csStaticBase: "./_static" } : undefined,
     ),
   )
 }

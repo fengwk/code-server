@@ -22,14 +22,36 @@ identity headers are stripped from every request and WebSocket upgrade,
 including management requests.
 
 An old epoch is rejected with HTTP 410. A view cannot be reached through
-another view's URL, and its browser session/WebSocket scope does not authorize a
-different view.
+another view's URL or authorized by another binding.
+
+The Daemon fetches the managed document at `/__kk/ide/view/<viewId>/<bindingEpoch>/`
+with the loopback management credential, `x-kk-studio-origin` (Studio's exact
+HTTP(S) origin), and `x-kk-studio-static-base` (`/ide-static/<version>`). The
+browser loads release-core assets, including the workbench entrypoint, CSS and
+fallback translations, from `/ide-static/<version>/lib/vscode/out/` on the IDE
+origin. Studio serves that immutable directory from the matching release. The
+callback, remote resources, bundled extension assets, and VS Code Webview endpoint
+stay relative to the view URL. The Webview keeps its own service worker where the
+browser supports it.
+The managed document does not load a PWA manifest or register the code-server PWA
+service worker.
+
+The workbench runs inside Studio, not as a top-level page. For each VS Code
+socket, it transfers one `MessagePort` to the configured Studio origin with
+`kk-studio.ide.connect`, the view identity, reconnection token and reconnect flag.
+Studio attaches the upstream managed upgrade with `skipWebSocketFrames=true` and
+only then sends `open`. The port carries unframed bytes as transferable
+`ArrayBuffer`s (1–64 KiB per message), with one `data` outstanding per direction
+until the consumer acknowledges it with `ack`. `close` ends the stream and
+`error` rejects an initial attach. Opening and queued bytes are bounded; bytes
+are not retransmitted by the bridge. The iframe does not open a second WebSocket
+or receive the Studio connection credential.
 
 ## Workbench actions in Studio
 
 The server passes the registered workspace file to the Workbench; a managed view ignores `folder`, `workspace`, `ew`, and `payload` from the browser URL. Studio can register an empty workspace (`folders: []`) without selecting a directory. Workspace menus cannot replace that binding, but the Daemon bridge can still update workspace folders through the VS Code extension API. This is not a filesystem sandbox.
 
-Open Folder uses the VS Code picker and sends the remote URI path to Studio as-is. New Window asks Studio for another tab, and Close This Workspace (including the File menu's Close Workspace action) asks Studio to close the current tab through its normal close flow. The `kk-studio.ide.native-action` message contains only `type`, `viewId`, `bindingEpoch`, and `action`, plus `directory` for Open Folder. After a rebind, it carries the current epoch; the previous epoch stays in the workbench configuration for layout recovery. Delivery is to the same-origin parent; a top-level managed Workbench does not open another browser tab as a fallback. Open File stays in the current editor. Standalone code-server keeps its usual commands and navigation.
+Open Folder uses the VS Code picker and sends the remote URI path to Studio as-is. New Window asks Studio for another tab, and Close This Workspace (including the File menu's Close Workspace action) asks Studio to close the current tab through its normal close flow. The `kk-studio.ide.native-action` message contains only `type`, `viewId`, `bindingEpoch`, and `action`, plus `directory` for Open Folder. After a rebind, it carries the current epoch; the previous epoch stays in the workbench configuration for layout recovery. Native actions and `kk-studio.ide.ready` go to the configured Studio parent origin, which can differ from the IDE origin. Open File stays in the current editor. Standalone code-server keeps its usual commands and navigation.
 
 ## Editor layout after refresh
 

@@ -20,7 +20,7 @@ import {
 import { SocketProxyProvider } from "../socket"
 import { type WebsocketRequest, Router as WsRouter } from "../wsRouter"
 import { createStaticHandler } from "./static"
-import { ensureVSCodeLoaded, getVSCodeServer, manifestHandler, mintKeyHandler } from "./vscode"
+import { ensureVSCodeLoaded, getVSCodeServer, mintKeyHandler } from "./vscode"
 
 interface ManagedViewParams {
   viewId?: string
@@ -174,6 +174,14 @@ function redirectTrailingSlash(req: express.Request, res: express.Response): boo
   return true
 }
 
+export function validStudioDocumentHeaders(origin: string | undefined, staticBase: string | undefined): boolean {
+  if (!origin || !staticBase || !/^\/ide-static\/[a-zA-Z0-9][a-zA-Z0-9._+-]*$/.test(staticBase)) {
+    return false
+  }
+  const url = URL.parse(origin)
+  return !!url && (url.protocol === "http:" || url.protocol === "https:") && url.origin === origin
+}
+
 export interface ManagedViewRouters {
   router: express.Router
   wsRouter: express.Router
@@ -222,7 +230,29 @@ export function createViewRouters(manager: ManagedViewManager): ManagedViewRoute
 
   router.use(validate)
   router.use("/_static", staticHandler)
-  router.get("/manifest.json", ensureAuthenticated, manifestHandler)
+  router.get("/manifest.json", (_req, res) => {
+    res.sendStatus(404)
+  })
+  const requireDocumentAccess = requireManagementAccess(manager)
+  router.use((req, res, next) => {
+    if (req.path !== "/") {
+      // Upstream also recognizes product-prefixed root aliases. Only the
+      // canonical document may receive Studio's trusted inputs.
+      delete req.headers["x-kk-studio-origin"]
+      delete req.headers["x-kk-studio-static-base"]
+      return next()
+    }
+    requireDocumentAccess(req, res, () => {
+      if (!validStudioDocumentHeaders(req.get("x-kk-studio-origin"), req.get("x-kk-studio-static-base"))) {
+        sendJson(res, 400, {
+          error: "INVALID_STUDIO_DOCUMENT",
+          message: "Valid Studio origin and static base are required",
+        })
+        return
+      }
+      next()
+    })
+  })
   router.post("/mint-key", ensureAuthenticated, mintKeyHandler)
   router.all(/.*/, ensureAuthenticated, ensureVSCodeLoaded, async (req, res) => {
     const server = getVSCodeServer()

@@ -1,0 +1,397 @@
+diff --git a/lib/vscode/src/vs/base/common/product.ts b/lib/vscode/src/vs/base/common/product.ts
+index 56d8b1727f2..3dc77880a64 100644
+--- a/lib/vscode/src/vs/base/common/product.ts
++++ b/lib/vscode/src/vs/base/common/product.ts
+@@ -120,7 +120,7 @@ export interface IProductConfiguration {
+ 	readonly codeServerVersion?: string
+ 	readonly rootEndpoint?: string
+ 	readonly updateEndpoint?: string
+-	readonly studioManagedView?: { readonly viewId: string; readonly bindingEpoch: string; readonly previousBindingEpoch?: string };
++	readonly studioManagedView?: { readonly viewId: string; readonly bindingEpoch: string; readonly previousBindingEpoch?: string; readonly studioOrigin: string; readonly viewStaticBase: string };
+ 	readonly logoutEndpoint?: string
+ 	readonly proxyEndpointTemplate?: string
+ 	readonly serviceWorker?: {
+diff --git a/lib/vscode/src/vs/code/browser/workbench/studioSocket.ts b/lib/vscode/src/vs/code/browser/workbench/studioSocket.ts
+new file mode 100644
+index 00000000000..02b44d1b02d
+--- /dev/null
++++ b/lib/vscode/src/vs/code/browser/workbench/studioSocket.ts
+@@ -0,0 +1,123 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++const maxChunk = 64 * 1024;
++const maxBuffered = 8 * 1024 * 1024;
++
++/** One dedicated port carries the unframed VS Code byte stream. */
++export class StudioSocket {
++	private state: 'pending' | 'open' | 'closed' = 'pending';
++	private readonly queue: ArrayBuffer[] = [];
++	private queuedBytes = 0;
++	private inFlight = 0;
++	private readonly timer: ReturnType<typeof setTimeout>;
++
++	constructor(private readonly port: MessagePort, private readonly events: {
++		open(): void;
++		data(bytes: ArrayBuffer): void;
++		close(clean: boolean): void;
++		error(error: Error): void;
++	}, openTimeout = 15_000) {
++		port.onmessage = event => this.receive(event.data, event.ports);
++		port.onmessageerror = () => this.abort('Invalid Studio socket message');
++		port.start();
++		this.timer = setTimeout(() => this.abort('Studio socket open timed out'), openTimeout);
++	}
++
++	send(data: ArrayBuffer | ArrayBufferView<ArrayBuffer>): void {
++		if (this.state === 'closed' || data.byteLength === 0) {
++			return;
++		}
++		if (data.byteLength > maxBuffered - this.queuedBytes - this.inFlight) {
++			this.abort('Studio socket send buffer exceeded');
++			return;
++		}
++		const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
++		for (let offset = 0; offset < bytes.byteLength; offset += maxChunk) {
++			const copy = bytes.slice(offset, offset + maxChunk).buffer;
++			this.queue.push(copy);
++			this.queuedBytes += copy.byteLength;
++		}
++		this.flush();
++	}
++
++	private flush(): void {
++		if (this.state === 'open' && !this.inFlight && this.queue.length) {
++			const bytes = this.queue.shift()!;
++			this.inFlight = bytes.byteLength;
++			this.queuedBytes -= this.inFlight;
++			this.port.postMessage({ type: 'data', bytes }, [bytes]);
++		}
++	}
++
++	private receive(message: unknown, ports: readonly MessagePort[]): void {
++		if (this.state === 'closed') {
++			return;
++		}
++		for (const port of ports) {
++			port.close();
++		}
++		if (!ports.length && message && typeof message === 'object' && Object.getPrototypeOf(message) === Object.prototype && 'type' in message) {
++			const size = Object.keys(message).length;
++			if (size === 1) {
++				if (message.type === 'close') {
++					this.finish(false, true);
++					return;
++				}
++				if (this.state === 'pending' && message.type === 'error') {
++					this.finish(false, false, 'Studio could not attach the IDE socket');
++					return;
++				}
++				if (this.state === 'pending' && message.type === 'open') {
++					clearTimeout(this.timer);
++					this.state = 'open';
++					this.events.open();
++					this.flush();
++					return;
++				}
++				if (this.state === 'open' && message.type === 'ack' && this.inFlight) {
++					this.inFlight = 0;
++					this.flush();
++					return;
++				}
++			}
++			if (this.state === 'open' && size === 2 && message.type === 'data' && 'bytes' in message && message.bytes instanceof ArrayBuffer && message.bytes.byteLength > 0 && message.bytes.byteLength <= maxChunk) {
++				this.events.data(message.bytes);
++				if (this.state === 'open') {
++					this.port.postMessage({ type: 'ack' });
++				}
++				return;
++			}
++		}
++		this.abort('Invalid Studio socket message');
++	}
++
++	close(): void {
++		this.finish(true, true);
++	}
++
++	abort(reason: string): void {
++		this.finish(true, false, reason);
++	}
++
++	private finish(notifyPeer: boolean, clean: boolean, reason = 'Studio socket closed before opening'): void {
++		if (this.state === 'closed') {
++			return;
++		}
++		const pending = this.state === 'pending';
++		this.state = 'closed';
++		clearTimeout(this.timer);
++		this.queue.length = this.queuedBytes = this.inFlight = 0;
++		if (notifyPeer) {
++			this.port.postMessage({ type: 'close' });
++		}
++		this.port.onmessage = this.port.onmessageerror = null;
++		this.port.close();
++		if (pending) {
++			this.events.error(new Error(reason));
++		}
++		this.events.close(clean);
++	}
++}
+diff --git a/lib/vscode/src/vs/code/browser/workbench/workbench.ts b/lib/vscode/src/vs/code/browser/workbench/workbench.ts
+index 4bb25462534..14168b8d542 100644
+--- a/lib/vscode/src/vs/code/browser/workbench/workbench.ts
++++ b/lib/vscode/src/vs/code/browser/workbench/workbench.ts
+@@ -24,6 +24,9 @@ import { AuthenticationSessionInfo } from '../../../workbench/services/authentic
+ import { extractLocalHostUriMetaDataForPortMapping, TunnelOptions, TunnelCreationOptions } from '../../../platform/tunnel/common/tunnel.js';
+ import type { IURLCallbackProvider } from '../../../workbench/services/url/browser/urlService.js';
+ import { create } from '../../../workbench/workbench.web.main.internal.js';
++import type { IWebSocketCloseEvent, IWebSocketFactory } from '../../../platform/remote/browser/browserSocketFactory.js';
++import type { IProductConfiguration } from '../../../base/common/product.js';
++import { StudioSocket } from './studioSocket.js';
+ 
+ interface ISecretStorageCrypto {
+ 	seal(data: string): Promise<string>;
+@@ -615,6 +618,56 @@ class WorkspaceProvider implements IWorkspaceProvider {
+ 	}
+ }
+ 
++function studioSocketFactory({ studioOrigin, viewId, bindingEpoch }: NonNullable<IProductConfiguration['studioManagedView']>): IWebSocketFactory {
++	return {
++		create(url) {
++			const query = new URLSearchParams(url.slice(url.indexOf('?') + 1));
++			const reconnectionToken = query.get('reconnectionToken');
++			const reconnect = query.get('reconnection');
++			if (!reconnectionToken || (reconnect !== 'true' && reconnect !== 'false')) {
++				throw new Error('Invalid VS Code socket query');
++			}
++			const { port1, port2 } = new MessageChannel();
++			const open = new Emitter<void>();
++			const data = new Emitter<ArrayBuffer>();
++			const error = new Emitter<unknown>();
++			const close = new Emitter<IWebSocketCloseEvent>();
++			let disposed = false;
++			const socket = new StudioSocket(port1, {
++				open: () => open.fire(),
++				data: bytes => data.fire(bytes),
++				error: cause => error.fire(cause),
++				close: clean => {
++					if (!disposed) {
++						close.fire({ code: clean ? 1000 : 1006, reason: '', wasClean: clean, event: undefined });
++					}
++					for (const emitter of [open, data, error, close]) {
++						emitter.dispose();
++					}
++				},
++			});
++			try {
++				mainWindow.parent.postMessage({ type: 'kk-studio.ide.connect', viewId, bindingEpoch, reconnectionToken, reconnect: reconnect === 'true' }, studioOrigin, [port2]);
++			} catch (cause) {
++				port2.close();
++				socket.close();
++				throw cause;
++			}
++			return {
++				onOpen: open.event,
++				onData: data.event,
++				onClose: close.event,
++				onError: error.event,
++				send: bytes => socket.send(bytes),
++				close: () => {
++					disposed = true;
++					socket.close();
++				},
++			};
++		},
++	};
++}
++
+ (function () {
+ 
+ 	// This script running at all means the page scripts were not blocked or rewritten.
+@@ -629,6 +682,11 @@ class WorkspaceProvider implements IWorkspaceProvider {
+ 		throw new Error('Missing web configuration element');
+ 	}
+ 	const config: IWorkbenchConstructionOptions & { folderUri?: UriComponents; workspaceUri?: UriComponents; callbackRoute: string } = { ...JSON.parse(configElementAttribute), remoteAuthority: location.host }
++	const managedView = config.productConfiguration?.studioManagedView;
++	if (managedView && mainWindow.parent === mainWindow) {
++		mainWindow.document.body.textContent = 'Open this IDE in Studio';
++		return;
++	}
+ 	const secretStorageKeyPath = (window.location.pathname + "/mint-key").replace(/\/\/+/g, "/");
+ 	const secretStorageCrypto = secretStorageKeyPath && ServerKeyedAESCrypto.supported()
+ 		? new ServerKeyedAESCrypto(secretStorageKeyPath) : new TransparentCrypto();
+@@ -636,6 +694,7 @@ class WorkspaceProvider implements IWorkspaceProvider {
+ 	// Create workbench
+ 	create(mainWindow.document.body, {
+ 		...config,
++		...(managedView ? { webSocketFactory: studioSocketFactory(managedView) } : {}),
+ 		windowIndicator: config.windowIndicator ?? { label: '$(remote)', tooltip: `${product.nameShort} Web` },
+ 		settingsSyncOptions: config.settingsSyncOptions ? { enabled: config.settingsSyncOptions.enabled, } : undefined,
+ 		workspaceProvider: WorkspaceProvider.create(config),
+diff --git a/lib/vscode/src/vs/server/node/webClientServer.ts b/lib/vscode/src/vs/server/node/webClientServer.ts
+index be7813b5855..f07534f46b9 100644
+--- a/lib/vscode/src/vs/server/node/webClientServer.ts
++++ b/lib/vscode/src/vs/server/node/webClientServer.ts
+@@ -343,17 +343,15 @@ export class WebClientServer {
+ 	 * Handle HTTP requests for /
+ 	 */
+ 	private async _handleRoot(req: http.IncomingMessage, res: http.ServerResponse, parsedUrl: URL): Promise<void> {
+-		// Prefix routes with basePath for clients. code-server's managed-view
+-		// router has already verified the view binding and strips the view prefix
+-		// from the request; relative URLs keep every emitted resource under the
+-		// current view path without trusting Referer.
++		// The managed router verifies the binding and document headers before
++		// stripping the view prefix. Non-core endpoints stay relative to the view.
+ 		const managedView = this._getFirstHeader(req, 'x-kk-managed-view') === '1';
+ 		const rootBase = managedView ? '.' : relativeRoot(getOriginalUrl(req))
+ 		const vscodeBase = managedView ? '.' : relativePath(getOriginalUrl(req))
+ 		const basePath = vscodeBase || this._getEffectiveBasePath(req);
+ 
+ 		const queryConnectionTokens = parsedUrl.searchParams.getAll(connectionTokenQueryName);
+-		if (queryConnectionTokens.length === 1) {
++		if (!managedView && queryConnectionTokens.length === 1) {
+ 			const queryConnectionToken = queryConnectionTokens[0];
+ 			// We got a connection token as a query parameter.
+ 			// We want to have a clean URL, so we strip it
+@@ -427,6 +425,9 @@ export class WebClientServer {
+ 
+ 		const staticRoute = posix.join(basePath, this._productPath, STATIC_PATH);
+ 		const callbackRoute = posix.join(basePath, this._productPath, CALLBACK_PATH);
++		const studioOrigin = this._getFirstHeader(req, 'x-kk-studio-origin');
++		const studioStaticBase = this._getFirstHeader(req, 'x-kk-studio-static-base');
++		const coreStaticRoute = managedView ? `${studioStaticBase}/lib/vscode` : staticRoute;
+ 
+ 		const resolveWorkspaceURI = (defaultLocation?: string) => defaultLocation && URI.file(resolve(defaultLocation)).with({ scheme: Schemas.vscodeRemote, authority: remoteAuthority });
+ 		let studioManagedView: IProductConfiguration['studioManagedView'];
+@@ -435,11 +436,11 @@ export class WebClientServer {
+ 			const viewId = this._getFirstHeader(req, 'x-kk-view-id');
+ 			const bindingEpoch = this._getFirstHeader(req, 'x-kk-binding-epoch');
+ 			const encodedPath = this._getFirstHeader(req, 'x-kk-workspace-path');
+-			if (!viewId || !bindingEpoch || !encodedPath) {
++			if (!viewId || !bindingEpoch || !encodedPath || !studioOrigin || !studioStaticBase) {
+ 				return serveError(req, res, 400, 'Missing managed workspace binding.');
+ 			}
+ 
+-			studioManagedView = { viewId, bindingEpoch, previousBindingEpoch: this._getFirstHeader(req, 'x-kk-previous-binding-epoch') };
++			studioManagedView = { viewId, bindingEpoch, studioOrigin, viewStaticBase: staticRoute, previousBindingEpoch: this._getFirstHeader(req, 'x-kk-previous-binding-epoch') };
+ 			const file = URI.file(Buffer.from(encodedPath, 'base64url').toString('utf8'));
+ 			managedWorkspaceUri = URI.from({
+ 				scheme: Schemas.vscodeRemote,
+@@ -449,7 +450,7 @@ export class WebClientServer {
+ 		}
+ 
+ 		const filePath = FileAccess.asFileUri(`vs/code/browser/workbench/workbench${this._environmentService.isBuilt ? '' : '-dev'}.html`).fsPath;
+-		const authSessionInfo = !this._environmentService.isBuilt && this._environmentService.args['github-auth'] ? {
++		const authSessionInfo = !managedView && !this._environmentService.isBuilt && this._environmentService.args['github-auth'] ? {
+ 			id: generateUuid(),
+ 			providerId: 'github',
+ 			accessToken: this._environmentService.args['github-auth'],
+@@ -493,6 +494,9 @@ export class WebClientServer {
+ 		}
+ 
+ 		productConfiguration.studioManagedView = studioManagedView;
++		if (managedView) {
++			delete productConfiguration.serviceWorker;
++		}
+ 
+ 		const workbenchWebConfiguration = {
+ 			remoteAuthority,
+@@ -540,9 +544,9 @@ export class WebClientServer {
+ 		const values: { [key: string]: string } = {
+ 			WORKBENCH_WEB_CONFIGURATION: asJSON(workbenchWebConfiguration),
+ 			WORKBENCH_AUTH_SESSION: authSessionInfo ? asJSON(authSessionInfo) : '',
+-			WORKBENCH_WEB_BASE_URL: staticRoute,
++			WORKBENCH_WEB_BASE_URL: coreStaticRoute,
+ 			WORKBENCH_NLS_URL,
+-			WORKBENCH_NLS_FALLBACK_URL: `${staticRoute}/out/nls.messages.js`,
++			WORKBENCH_NLS_FALLBACK_URL: `${coreStaticRoute}/out/nls.messages.js`,
+ 			WORKBENCH_SCRIPT_NONCE: scriptNonce,
+ 			BASE: rootBase,
+ 			VS_BASE: basePath,
+@@ -569,7 +573,10 @@ export class WebClientServer {
+ 
+ 		let data;
+ 		try {
+-			const workbenchTemplate = (await promises.readFile(filePath)).toString();
++			let workbenchTemplate = (await promises.readFile(filePath)).toString();
++			if (managedView) {
++				workbenchTemplate = workbenchTemplate.replace(/<link rel="manifest"[^>]*>/, '');
++			}
+ 			data = renderWorkbenchTemplate(workbenchTemplate, values);
+ 		} catch (e) {
+ 			res.writeHead(404, { 'Content-Type': 'text/plain' });
+@@ -582,7 +589,9 @@ export class WebClientServer {
+ 			'Content-Type': 'text/html',
+ 			'Content-Security-Policy': cspDirectives
+ 		};
+-		if (this._connectionToken.type !== ServerConnectionTokenType.None) {
++		if (managedView) {
++			headers['Cache-Control'] = 'no-store';
++		} else if (this._connectionToken.type !== ServerConnectionTokenType.None) {
+ 			// At this point we know the client has a valid cookie
+ 			// and we want to set it prolong it to ensure that this
+ 			// client is valid for another 1 week at least
+diff --git a/lib/vscode/src/vs/workbench/browser/studioNativeActions.ts b/lib/vscode/src/vs/workbench/browser/studioNativeActions.ts
+index 1591c1cf812..b502940f166 100644
+--- a/lib/vscode/src/vs/workbench/browser/studioNativeActions.ts
++++ b/lib/vscode/src/vs/workbench/browser/studioNativeActions.ts
+@@ -8,7 +8,7 @@ import type { IProductConfiguration } from '../../base/common/product.js';
+ 
+ type NativeAction = { action: 'open-folder'; directory: string } | { action: 'new-window' | 'close-workspace' };
+ 
+-export function postStudioNativeAction({ viewId, bindingEpoch }: NonNullable<IProductConfiguration['studioManagedView']>, action: NativeAction): void {
++export function postStudioNativeAction({ viewId, bindingEpoch, studioOrigin }: NonNullable<IProductConfiguration['studioManagedView']>, action: NativeAction): void {
+ 	if (mainWindow.parent !== mainWindow) {
+ 		mainWindow.parent.postMessage({
+ 			type: 'kk-studio.ide.native-action',
+@@ -16,6 +16,6 @@ export function postStudioNativeAction({ viewId, bindingEpoch }: NonNullable<IPr
+ 			bindingEpoch,
+ 			action: action.action,
+ 			...(action.action === 'open-folder' ? { directory: action.directory } : {}),
+-		}, mainWindow.location.origin);
++		}, studioOrigin);
+ 	}
+ }
+diff --git a/lib/vscode/src/vs/workbench/browser/web.factory.ts b/lib/vscode/src/vs/workbench/browser/web.factory.ts
+index e342f838f40..d80307e4fed 100644
+--- a/lib/vscode/src/vs/workbench/browser/web.factory.ts
++++ b/lib/vscode/src/vs/workbench/browser/web.factory.ts
+@@ -12,6 +12,7 @@ import { mark, PerformanceMark } from '../../base/common/performance.js';
+ import { MenuId, MenuRegistry } from '../../platform/actions/common/actions.js';
+ import { DeferredPromise } from '../../base/common/async.js';
+ import { asArray } from '../../base/common/arrays.js';
++import { mainWindow } from '../../base/browser/window.js';
+ import { IProgress, IProgressCompositeOptions, IProgressDialogOptions, IProgressNotificationOptions, IProgressOptions, IProgressStep, IProgressWindowOptions } from '../../platform/progress/common/progress.js';
+ import { LogLevel } from '../../platform/log/common/log.js';
+ import { IEmbedderTerminalOptions } from '../services/terminal/common/embedderTerminalService.js';
+@@ -62,6 +63,10 @@ export function create(domElement: HTMLElement, options: IWorkbenchConstructionO
+ 	new BrowserMain(domElement, options).open().then(workbench => {
+ 		instantiatedWorkbench = workbench;
+ 		workbenchPromise.complete(workbench);
++		const view = options.productConfiguration?.studioManagedView;
++		if (view && mainWindow.parent !== mainWindow) {
++			mainWindow.parent.postMessage({ type: 'kk-studio.ide.ready', viewId: view.viewId, bindingEpoch: view.bindingEpoch }, view.studioOrigin);
++		}
+ 	});
+ 
+ 	return toDisposable(() => {
+diff --git a/lib/vscode/src/vs/workbench/services/extensionManagement/browser/builtinExtensionsScannerService.ts b/lib/vscode/src/vs/workbench/services/extensionManagement/browser/builtinExtensionsScannerService.ts
+index 935430f6931..ae48917fc68 100644
+--- a/lib/vscode/src/vs/workbench/services/extensionManagement/browser/builtinExtensionsScannerService.ts
++++ b/lib/vscode/src/vs/workbench/services/extensionManagement/browser/builtinExtensionsScannerService.ts
+@@ -47,7 +47,11 @@ export class BuiltinExtensionsScannerService implements IBuiltinExtensionsScanne
+ 				this.nlsUrl = URI.joinPath(URI.parse(nlsBaseUrl), productService.commit, productService.version, Language.value());
+ 			}
+ 
+-			const builtinExtensionsServiceUrl = FileAccess.asBrowserUri(builtinExtensionsPath);
++			// Managed core assets are shared, but each IDE host serves its own extensions.
++			const view = productService.studioManagedView;
++			const builtinExtensionsServiceUrl = view
++				? URI.parse(new URL(`${view.viewStaticBase}/extensions`, mainWindow.location.href).href)
++				: FileAccess.asBrowserUri(builtinExtensionsPath);
+ 			if (builtinExtensionsServiceUrl) {
+ 				let bundledExtensions: IBundledExtension[] = [];
+ 

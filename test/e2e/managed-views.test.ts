@@ -1,9 +1,11 @@
+import { randomBytes } from "crypto"
 import { promises as fs } from "fs"
 import * as http from "http"
 import { createProxyServer } from "http-proxy"
-import { AddressInfo, Socket } from "net"
+import { AddressInfo, Socket, createConnection } from "net"
 import * as path from "path"
 import { Browser, BrowserContext, Page } from "playwright"
+import { WebSocket, WebSocketServer } from "ws"
 import { expect, test } from "./baseFixture"
 import { CodeServer } from "./models/CodeServer"
 
@@ -19,6 +21,487 @@ interface ApiResult {
 interface ViewPage {
   context: BrowserContext
   page: Page
+  fixture: ManagedViewFixture
+}
+
+const activeFixtures = new Set<ManagedViewFixture>()
+
+function workbench(page: Page) {
+  return page.frameLocator("iframe").locator(".monaco-workbench")
+}
+
+async function launchFixturePage(page: Page, fixture: ManagedViewFixture, landingUrl?: string): Promise<string> {
+  const origin = await fixture.start()
+  activeFixtures.add(fixture)
+  await proxyManagedDocument(page, fixture, landingUrl ? new URL(landingUrl).origin : origin)
+  page.on("websocket", (webSocket) => fixture.browserWebSocketUrls.push(webSocket.url()))
+  page.on("request", (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.includes("/ide-static/")) {
+      fixture.staticAssetUrls.push(url.href)
+    }
+    if (url.pathname.endsWith("/manifest.json")) {
+      fixture.manifestRequests.push(url.pathname)
+    }
+    if (url.pathname.endsWith("/_static/out/browser/serviceWorker.js")) {
+      fixture.pwaServiceWorkerRequests.push(url.pathname)
+    }
+  })
+  page.context().on("serviceworker", (worker) => {
+    if (new URL(worker.url()).pathname.endsWith("/_static/out/browser/serviceWorker.js")) {
+      fixture.pwaServiceWorkers.push(worker.url())
+    }
+  })
+  await page.goto(landingUrl ?? origin)
+  return origin
+}
+
+async function proxyManagedDocument(page: Page, fixture: ManagedViewFixture, studioOrigin: string): Promise<void> {
+  await page.route("**/*", async (route) => {
+    const request = route.request()
+    const { pathname, search } = new URL(request.url())
+    if (pathname.startsWith("/ide-static/test/lib/vscode/out/")) {
+      const response = await route.fetch({ url: `${fixture.originUrl()}${pathname}${search}` })
+      await route.fulfill({ response })
+      return
+    }
+    const segments = pathname.split("/").filter(Boolean)
+    const isViewId = (value: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)
+    const directDocument =
+      segments.length === 5 &&
+      segments[0] === "__kk" &&
+      segments[1] === "ide" &&
+      segments[2] === "view" &&
+      isViewId(segments[3]) &&
+      /^[1-9][0-9]*$/.test(segments[4])
+    const stableDocument =
+      pathname.endsWith("/") &&
+      segments.length === 3 &&
+      segments[0] === "ide" &&
+      segments[1] === "environment" &&
+      isViewId(segments[2])
+    const managedDocument = directDocument || stableDocument
+    if (!request.isNavigationRequest() || !managedDocument) {
+      await route.continue()
+      return
+    }
+    fixture.managementTokenPaths.push(pathname)
+    await route.continue({
+      headers: {
+        ...request.headers(),
+        ...fixture.headers(),
+        "x-kk-studio-origin": studioOrigin,
+        "x-kk-studio-management-token": TOKEN,
+      },
+    })
+  })
+}
+
+async function assertManagedViewAssets(page: Page, fixture: ManagedViewFixture): Promise<void> {
+  expect(fixture.headers()["x-kk-studio-static-base"]).toBe("/ide-static/test")
+  expect(fixture.managementTokenPaths.length).toBeGreaterThan(0)
+  expect(
+    fixture.managementTokenPaths.every(
+      (pathname) => pathname.startsWith("/__kk/ide/view/") || pathname.startsWith("/ide/environment/"),
+    ),
+  ).toBe(true)
+  await expect(page.frameLocator("iframe").locator('link[rel="manifest"]')).toHaveCount(0)
+  expect(fixture.manifestRequests).toEqual([])
+  expect(fixture.pwaServiceWorkerRequests).toEqual([])
+  expect(fixture.pwaServiceWorkers).toEqual([])
+  const ideFrame = page.frames().find((frame) => frame !== page.mainFrame() && frame.url() !== "about:blank")
+  expect(ideFrame).toBeDefined()
+  const ideOrigin = new URL(ideFrame!.url()).origin
+  expect(fixture.staticAssetUrls.length).toBeGreaterThan(0)
+  expect(
+    fixture.staticAssetUrls.every((assetUrl) => {
+      const url = new URL(assetUrl)
+      return url.origin === ideOrigin && url.pathname.startsWith("/ide-static/test/lib/vscode/out/")
+    }),
+  ).toBe(true)
+  const pwaRegistrations = await ideFrame!.evaluate(async () => {
+    if (!("serviceWorker" in navigator)) {
+      return []
+    }
+    const registrations = await navigator.serviceWorker.getRegistrations()
+    return registrations
+      .map((registration) => registration.active?.scriptURL ?? "")
+      .filter((url) => url !== "" && new URL(url).pathname.endsWith("/_static/out/browser/serviceWorker.js"))
+  })
+  expect(pwaRegistrations).toEqual([])
+}
+
+function assertFixtureBridgeOnly(fixture: ManagedViewFixture): void {
+  expect(fixture.browserWebSocketUrls.length).toBeGreaterThan(0)
+  expect(fixture.browserWebSocketUrls).toEqual(fixture.browserWebSocketUrls.map(() => fixture.bridgeUrl()))
+}
+
+async function setViewFrame(page: Page, src: string): Promise<void> {
+  await page.evaluate((url) => {
+    let iframe = document.querySelector("iframe")
+    if (!iframe) {
+      iframe = document.createElement("iframe")
+      iframe.style.cssText = "width: 100%; height: 95vh"
+      document.body.append(iframe)
+    }
+    iframe.src = url
+  }, src)
+}
+
+/**
+ * Studio's parent fixture. It receives the managed workbench's
+ * transferred MessagePort and relays unframed VS Code protocol bytes through a
+ * fixture-only WebSocket to a raw skipWebSocketFrames upstream connection.
+ */
+class ManagedViewFixture {
+  private readonly server: http.Server
+  private readonly bridgeServer = new WebSocketServer({ noServer: true })
+  private readonly sockets = new Set<Socket>()
+  private readonly webSockets = new Set<WebSocket>()
+  private origin = ""
+  private readonly staticRoot = path.resolve(
+    __dirname,
+    "../..",
+    process.env.CODE_SERVER_TEST_ENTRY ?? ".",
+    "lib/vscode/out",
+  )
+  public readonly browserWebSocketUrls: string[] = []
+  public readonly managementTokenPaths: string[] = []
+  public readonly staticAssetUrls: string[] = []
+  public readonly manifestRequests: string[] = []
+  public readonly pwaServiceWorkerRequests: string[] = []
+  public readonly pwaServiceWorkers: string[] = []
+  public readonly stats = { upgrades: 0, bytesToUpstream: 0, bytesFromUpstream: 0 }
+
+  constructor(private readonly codeServerAddress: string) {
+    this.server = http.createServer((req, res) => {
+      const pathname = new URL(req.url ?? "/", this.origin).pathname
+      if (pathname === "/") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+        res.end(this.parentDocument())
+        return
+      }
+      const prefix = "/ide-static/test/lib/vscode/out/"
+      if (pathname.startsWith(prefix)) {
+        void this.serveCoreAsset(pathname.slice(prefix.length), res)
+        return
+      }
+      res.writeHead(404).end()
+    })
+
+    this.server.on("upgrade", (req, socket, head) => {
+      if (req.url !== "/bridge") {
+        socket.destroy()
+        return
+      }
+      this.bridgeServer.handleUpgrade(req, socket, head, (webSocket) => {
+        this.bridgeServer.emit("connection", webSocket, req)
+      })
+    })
+
+    this.bridgeServer.on("connection", (webSocket) => {
+      this.webSockets.add(webSocket)
+      webSocket.once("close", () => this.webSockets.delete(webSocket))
+      let attached = false
+      let upstream: Socket | undefined
+      let waitingForUpstreamAck = false
+      let pendingUpstreamData: Buffer | undefined
+      let pendingOffset = 0
+      const sendNextUpstreamData = () => {
+        if (!upstream || !pendingUpstreamData || waitingForUpstreamAck || webSocket.readyState !== WebSocket.OPEN) {
+          return
+        }
+        if (pendingOffset >= pendingUpstreamData.length) {
+          pendingUpstreamData = undefined
+          pendingOffset = 0
+          upstream.resume()
+          return
+        }
+        const end = Math.min(pendingOffset + 64 * 1024, pendingUpstreamData.length)
+        const chunk = pendingUpstreamData.subarray(pendingOffset, end)
+        waitingForUpstreamAck = true
+        webSocket.send(chunk, { binary: true }, (error) => {
+          if (error) {
+            upstream?.destroy(error)
+          }
+        })
+      }
+      const sendError = (message: string) => {
+        if (webSocket.readyState === WebSocket.OPEN) {
+          webSocket.send(JSON.stringify({ type: "error", message }))
+        }
+      }
+      const attach = (message: any) => {
+        if (
+          message?.type !== "connect" ||
+          typeof message.viewId !== "string" ||
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(message.viewId) ||
+          typeof message.bindingEpoch !== "string" ||
+          !/^[1-9][0-9]*$/.test(message.bindingEpoch) ||
+          typeof message.reconnectionToken !== "string" ||
+          typeof message.reconnect !== "boolean"
+        ) {
+          sendError("Invalid managed bridge connection")
+          webSocket.close()
+          return
+        }
+        attached = true
+        const target = new URL(this.codeServerAddress.replace("localhost", "127.0.0.1"))
+        if (target.protocol !== "http:") {
+          sendError("The managed bridge fixture requires the local HTTP test server")
+          webSocket.close()
+          return
+        }
+        const query = new URLSearchParams({
+          reconnectionToken: message.reconnectionToken,
+          reconnection: String(message.reconnect),
+          skipWebSocketFrames: "true",
+        })
+        const requestPath = `/__kk/ide/view/${message.viewId}/${message.bindingEpoch}/websocket?${query}`
+        const socket = createConnection({ host: "127.0.0.1", port: Number(target.port) })
+        upstream = socket
+        this.sockets.add(socket)
+        socket.once("close", () => this.sockets.delete(socket))
+        socket.once("error", (error) => sendError(error.message))
+        let response = Buffer.alloc(0)
+        const onHandshake = (chunk: Buffer) => {
+          response = Buffer.concat([response, chunk])
+          const headerEnd = response.indexOf("\r\n\r\n")
+          if (headerEnd === -1) {
+            return
+          }
+          socket.off("data", onHandshake)
+          const headers = response.subarray(0, headerEnd).toString("latin1")
+          if (!/^HTTP\/1\.1 101\b/.test(headers)) {
+            sendError(`Raw upstream rejected the fixture connection: ${headers.split("\r\n", 1)[0]}`)
+            socket.destroy()
+            return
+          }
+          this.stats.upgrades++
+          socket.on("data", (data) => {
+            this.stats.bytesFromUpstream += data.length
+            if (pendingUpstreamData) {
+              socket.destroy(new Error("Unexpected unacknowledged upstream data"))
+              return
+            }
+            pendingUpstreamData = Buffer.from(data)
+            pendingOffset = 0
+            socket.pause()
+            sendNextUpstreamData()
+          })
+          socket.once("end", () => {
+            if (webSocket.readyState === WebSocket.OPEN) {
+              webSocket.send(JSON.stringify({ type: "close" }))
+            }
+          })
+          socket.once("close", () => {
+            if (webSocket.readyState === WebSocket.OPEN) {
+              webSocket.send(JSON.stringify({ type: "close" }))
+            }
+          })
+          webSocket.send(JSON.stringify({ type: "open" }))
+          const initialData = response.subarray(headerEnd + 4)
+          if (initialData.length > 0) {
+            pendingUpstreamData = Buffer.from(initialData)
+            socket.pause()
+            sendNextUpstreamData()
+          }
+        }
+        socket.on("data", onHandshake)
+        socket.once("connect", () => {
+          const key = randomBytes(16).toString("base64")
+          socket.write(
+            [
+              `GET ${requestPath} HTTP/1.1`,
+              `Host: 127.0.0.1:${target.port}`,
+              `Origin: ${target.origin}`,
+              "Connection: Upgrade",
+              "Upgrade: websocket",
+              `Sec-WebSocket-Key: ${key}`,
+              "Sec-WebSocket-Version: 13",
+              "",
+              "",
+            ].join("\r\n"),
+          )
+        })
+      }
+
+      webSocket.on("message", (data, isBinary) => {
+        if (!attached) {
+          try {
+            attach(JSON.parse(data.toString()))
+          } catch {
+            sendError("Invalid managed bridge connection message")
+            webSocket.close()
+          }
+          return
+        }
+        if (isBinary) {
+          if (!upstream) {
+            return
+          }
+          const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer)
+          this.stats.bytesToUpstream += bytes.length
+          upstream.write(bytes, (error) => {
+            if (error) {
+              sendError(error.message)
+              return
+            }
+            if (webSocket.readyState === WebSocket.OPEN) {
+              webSocket.send(JSON.stringify({ type: "ack", direction: "iframe" }))
+            }
+          })
+          return
+        }
+        let message: any
+        try {
+          message = JSON.parse(data.toString())
+        } catch {
+          sendError("Invalid managed bridge control message")
+          webSocket.close()
+          return
+        }
+        if (message?.type === "ack" && message.direction === "upstream" && waitingForUpstreamAck) {
+          waitingForUpstreamAck = false
+          if (pendingUpstreamData) {
+            pendingOffset = Math.min(pendingOffset + 64 * 1024, pendingUpstreamData.length)
+          }
+          sendNextUpstreamData()
+        } else if (message?.type === "close") {
+          upstream?.destroy()
+          webSocket.close()
+        }
+      })
+      webSocket.once("close", () => upstream?.destroy())
+    })
+  }
+
+  async start(): Promise<string> {
+    await new Promise<void>((resolve) => this.server.listen(0, "127.0.0.1", resolve))
+    this.origin = `http://127.0.0.1:${(this.server.address() as AddressInfo).port}`
+    return this.origin
+  }
+
+  async close(): Promise<void> {
+    for (const webSocket of this.webSockets) {
+      webSocket.terminate()
+    }
+    for (const socket of this.sockets) {
+      socket.destroy()
+    }
+    this.bridgeServer.close()
+    if (this.server.listening) {
+      await new Promise<void>((resolve, reject) => this.server.close((error) => (error ? reject(error) : resolve())))
+    }
+  }
+
+  headers(): Record<string, string> {
+    return {
+      "x-kk-studio-origin": this.origin,
+      "x-kk-studio-static-base": "/ide-static/test",
+    }
+  }
+
+  originUrl(): string {
+    return this.origin
+  }
+
+  bridgeUrl(): string {
+    return this.origin.replace(/^http:/, "ws:") + "/bridge"
+  }
+
+  parentDocument(): string {
+    return `<!doctype html><html><body><iframe style="width:100%;height:95vh"></iframe><script>
+      window.addEventListener("message", (event) => {
+        const frame = document.querySelector("iframe");
+        if (!frame) return;
+        const frameOrigin = frame.src ? new URL(frame.src).origin : "";
+        const message = event.data;
+        if (event.source === frame.contentWindow && event.origin === frameOrigin && message?.type === "kk-studio.ide.ready") {
+          window.__managedViewReady = {
+            message,
+            sourceMatches: event.source === frame.contentWindow,
+            eventOrigin: event.origin,
+            parentOrigin: location.origin,
+          };
+          return;
+        }
+        if (event.source !== frame.contentWindow || event.origin !== frameOrigin ||
+            message?.type !== "kk-studio.ide.connect" || typeof message.viewId !== "string" ||
+            typeof message.bindingEpoch !== "string" || typeof message.reconnectionToken !== "string" ||
+            typeof message.reconnect !== "boolean" || event.ports.length !== 1) return;
+        const expected = new URL(frame.src);
+        const directView = /^\\/__kk\\/ide\\/view\\/([^/]+)\\/([^/]+)\\//.exec(expected.pathname);
+        const stableView = /^\\/ide\\/environment\\/([^/]+)\\/$/.exec(expected.pathname);
+        if (directView && (directView[1] !== message.viewId || directView[2] !== message.bindingEpoch)) return;
+        if (stableView && stableView[1] !== message.viewId) return;
+        if ((!directView && !stableView) || !/^[1-9][0-9]*$/.test(message.bindingEpoch)) return;
+        const port = event.ports[0];
+        const transport = new WebSocket(${JSON.stringify(this.bridgeUrl())});
+        transport.binaryType = "arraybuffer";
+        port.start();
+        port.onmessage = ({ data }) => {
+          if (data?.type === "data" && data.bytes instanceof ArrayBuffer && data.bytes.byteLength > 0 && data.bytes.byteLength <= 65536) {
+            if (transport.readyState === WebSocket.OPEN) transport.send(data.bytes);
+          } else if (data?.type === "ack") {
+            if (transport.readyState === WebSocket.OPEN) transport.send(JSON.stringify({type:"ack", direction:"upstream"}));
+          } else if (data?.type === "close") {
+            if (transport.readyState === WebSocket.OPEN) transport.send(JSON.stringify({type:"close"}));
+            port.close();
+          }
+        };
+        transport.onopen = () => transport.send(JSON.stringify({type:"connect", viewId:message.viewId, bindingEpoch:message.bindingEpoch, reconnectionToken:message.reconnectionToken, reconnect:message.reconnect}));
+        transport.onmessage = ({ data }) => {
+          if (data instanceof ArrayBuffer) {
+            port.postMessage({type:"data", bytes:data}, [data]);
+            return;
+          }
+          let control;
+          try { control = JSON.parse(data); } catch { return; }
+          if (control.type === "open") port.postMessage({type:"open"});
+          else if (control.type === "ack" && control.direction === "iframe") port.postMessage({type:"ack"});
+          else if (control.type === "close") port.postMessage({type:"close"});
+          else if (control.type === "error") port.postMessage({type:"error"});
+        };
+        transport.onerror = () => port.postMessage({type:"error"});
+        transport.onclose = () => port.postMessage({type:"close"});
+      });
+    </script></body></html>`
+  }
+
+  private async serveCoreAsset(relativePath: string, res: http.ServerResponse): Promise<void> {
+    let decodedPath: string
+    try {
+      decodedPath = decodeURIComponent(relativePath)
+    } catch {
+      res.writeHead(400).end()
+      return
+    }
+    const root = this.staticRoot
+    const filePath = path.resolve(root, decodedPath)
+    if (!filePath.startsWith(`${root}${path.sep}`)) {
+      res.writeHead(403).end()
+      return
+    }
+    try {
+      const content = await fs.readFile(filePath)
+      const extension = path.extname(filePath)
+      const contentTypes: Record<string, string> = {
+        ".js": "text/javascript",
+        ".css": "text/css",
+        ".svg": "image/svg+xml",
+        ".json": "application/json",
+        ".html": "text/html",
+        ".wasm": "application/wasm",
+        ".woff2": "font/woff2",
+      }
+      const contentType = contentTypes[extension] ?? "application/octet-stream"
+      res.writeHead(200, { "content-type": contentType, "cache-control": "public, max-age=31536000, immutable" })
+      res.end(content)
+    } catch {
+      res.writeHead(404).end()
+    }
+  }
 }
 
 function request(address: string, method: string, pathname: string, body?: unknown): Promise<ApiResult> {
@@ -72,28 +555,40 @@ async function openView(
 ): Promise<ViewPage> {
   const context = await browser.newContext()
   const page = await context.newPage()
-  await page.goto(`${address}/__kk/ide/view/${viewId}/${epoch}/?workspace=${encodeURIComponent(workspacePath)}`, {
-    waitUntil: "domcontentloaded",
-    timeout: 120000,
-  })
-  await page.locator(".monaco-workbench").waitFor({ state: "visible", timeout: 120000 })
-  return { context, page }
+  const fixture = new ManagedViewFixture(address)
+  await launchFixturePage(page, fixture)
+  await setViewFrame(
+    page,
+    `${address}/__kk/ide/view/${viewId}/${epoch}/?workspace=${encodeURIComponent(workspacePath)}`,
+  )
+  await workbench(page).waitFor({ state: "visible", timeout: 120000 })
+  await expect.poll(() => fixture.browserWebSocketUrls.length).toBeGreaterThan(0)
+  await assertManagedViewAssets(page, fixture)
+  assertFixtureBridgeOnly(fixture)
+  return { context, page, fixture }
 }
 
 async function createTerminal(page: Page): Promise<void> {
+  await workbench(page).click({ position: { x: 400, y: 20 } })
   await page.keyboard.press("Control+Shift+P")
-  await page.locator(".quick-input-widget input").waitFor({ state: "visible", timeout: 30000 })
+  await page.frameLocator("iframe").locator(".quick-input-widget input").waitFor({ state: "visible", timeout: 30000 })
   await page.keyboard.type("Terminal: Create New Terminal", { delay: 20 })
   await page.keyboard.press("Enter")
-  await page.locator("textarea.xterm-helper-textarea").first().waitFor({ state: "attached", timeout: 60000 })
+  await page.frameLocator("iframe").locator("textarea.xterm-helper-textarea").first().waitFor({
+    state: "attached",
+    timeout: 60000,
+  })
 }
 
 async function focusRestoredTerminal(page: Page): Promise<void> {
+  await workbench(page).click({ position: { x: 400, y: 20 } })
   await page.keyboard.press("Control+Shift+P")
-  await page.locator(".quick-input-widget input").waitFor({ state: "visible", timeout: 30000 })
+  await page.frameLocator("iframe").locator(".quick-input-widget input").waitFor({ state: "visible", timeout: 30000 })
   await page.keyboard.type("Terminal: Focus Terminal", { delay: 20 })
   await page.keyboard.press("Enter")
-  await expect.poll(() => page.locator(".xterm").count(), { timeout: 30000 }).toBeGreaterThanOrEqual(1)
+  await expect
+    .poll(() => page.frameLocator("iframe").locator(".xterm").count(), { timeout: 30000 })
+    .toBeGreaterThanOrEqual(1)
 }
 
 function pidAlive(pid: number): boolean {
@@ -144,14 +639,11 @@ async function descendantPids(root: number): Promise<number[]> {
   return [...descendants]
 }
 
-async function requestHeader(address: string, pathname: string, header: string): Promise<string | undefined> {
+function requestDocumentStatus(address: string, pathname: string, headers: Record<string, string>): Promise<number> {
   return new Promise((resolve, reject) => {
-    const req = http.get(`${address.replace("localhost", "127.0.0.1")}${pathname}`, (response) => {
+    const req = http.get(`${address.replace("localhost", "127.0.0.1")}${pathname}`, { headers }, (response) => {
       response.resume()
-      response.on("end", () => {
-        const value = response.headers[header]
-        resolve(Array.isArray(value) ? value[0] : value)
-      })
+      response.on("end", () => resolve(response.statusCode ?? 0))
     })
     req.on("error", reject)
   })
@@ -162,7 +654,7 @@ test.describe("managed views", () => {
 
   // Each test closes its process to prove cleanup; the next test needs a new server and data directory.
   test.use({
-    codeServer: async ({}, use, testInfo) => {
+    codeServer: async (_fixtures, use, testInfo) => {
       await use(
         new CodeServer(
           testInfo.title,
@@ -177,6 +669,10 @@ test.describe("managed views", () => {
   })
 
   test.afterEach(async ({ codeServer }) => {
+    for (const fixture of activeFixtures) {
+      await fixture.close()
+    }
+    activeFixtures.clear()
     const root = await codeServer.pid()
     const children = await descendantPids(root)
     await codeServer.close()
@@ -199,29 +695,22 @@ test.describe("managed views", () => {
       await fs.writeFile(path.join(root, file), "Managed reload marker\n")
       await register(address, VIEW_A, "1", workspace)
 
-      // Like the Studio/Daemon gateway, keep the browser path stable and rewrite
-      // HTTP and WebSocket traffic to the currently registered epoch.
+      // Keep the document path stable across epochs. Host this parent on the
+      // same origin as its iframe so the snapshot test can inspect sessionStorage.
       let epoch = "1"
       const viewPath = `/ide/environment/${VIEW_A}/`
       const checkpointKey = `code-server.editor-reload.v1:${viewPath}`
-      const proxy = createProxyServer({ target: address, ws: true })
+      const fixture = new ManagedViewFixture(address)
+      const proxy = createProxyServer({ target: address })
       const server = http.createServer((req, res) => {
         if (req.url === "/") {
           res.writeHead(200, { "Content-Type": "text/html" })
-          res.end("<body></body>")
+          res.end(fixture.parentDocument())
         } else if (req.url?.startsWith(viewPath)) {
           req.url = `/__kk/ide/view/${VIEW_A}/${epoch}/${req.url.slice(viewPath.length)}`
           proxy.web(req, res)
         } else {
           res.writeHead(404).end()
-        }
-      })
-      server.on("upgrade", (req, socket, head) => {
-        if (req.url?.startsWith(viewPath)) {
-          req.url = `/__kk/ide/view/${VIEW_A}/${epoch}/${req.url.slice(viewPath.length)}`
-          proxy.ws(req, socket, head)
-        } else {
-          socket.destroy()
         }
       })
       const sockets = new Set<Socket>()
@@ -249,21 +738,19 @@ test.describe("managed views", () => {
           }
         }, viewPath)
         const mount = async () => {
-          await page.evaluate((src) => {
-            const iframe = document.createElement("iframe")
-            iframe.style.cssText = "width: 100%; height: 95vh"
-            iframe.src = src
-            document.body.append(iframe)
-          }, viewPath)
+          await setViewFrame(page, `${host}${viewPath}`)
           const workbench = page.frameLocator("iframe")
           await expect(workbench.locator(".monaco-workbench")).toBeVisible({ timeout: 120000 })
           await expect(workbench.locator(".explorer-folders-view").getByText(file, { exact: true })).toBeVisible({
             timeout: 120000,
           })
+          await expect.poll(() => fixture.browserWebSocketUrls.length).toBeGreaterThan(0)
+          await assertManagedViewAssets(page, fixture)
+          assertFixtureBridgeOnly(fixture)
           return workbench
         }
 
-        await page.goto(host)
+        await launchFixturePage(page, fixture, host)
         const initial = await mount()
         await initial.locator(".explorer-folders-view").getByText(file, { exact: true }).dblclick()
         const activeTab = initial.locator('.tab[aria-selected="true"]').filter({ hasText: file })
@@ -335,18 +822,15 @@ test.describe("managed views", () => {
       const initialUrl = urlForEpoch("1")
       const epoch = rebind ? "2" : "1"
       const viewUrl = urlForEpoch(epoch)
-      const hostUrl = `${address}/native-actions-fixture`
-      await page.route(hostUrl, (route) =>
-        route.fulfill({ contentType: "text/html", body: '<iframe style="width: 100%; height: 95vh"></iframe>' }),
-      )
-      await page.goto(hostUrl)
+      const fixture = new ManagedViewFixture(address)
+      await launchFixturePage(page, fixture)
       const messages: Record<string, string>[] = []
       await page.exposeFunction("recordStudioAction", (message: Record<string, string>) => messages.push(message))
       await page.evaluate((url) => {
         const frame = document.querySelector("iframe")!
         window.addEventListener("message", (event) => {
           if (
-            event.origin === location.origin &&
+            event.origin === new URL(frame.src).origin &&
             event.source === frame.contentWindow &&
             event.data?.type === "kk-studio.ide.native-action"
           ) {
@@ -360,14 +844,28 @@ test.describe("managed views", () => {
       const workbench = page.frameLocator("iframe")
       const openFolder = workbench.getByRole("button", { name: "Open Folder", exact: true })
       await expect(openFolder).toBeVisible()
+      await expect.poll(() => fixture.browserWebSocketUrls.length).toBeGreaterThan(0)
+      await assertManagedViewAssets(page, fixture)
+      assertFixtureBridgeOnly(fixture)
       if (rebind) {
         await register(address, VIEW_A, epoch, workspace)
-        await page.frame({ url: initialUrl })!.goto(viewUrl, { waitUntil: "domcontentloaded" })
+        await setViewFrame(page, viewUrl)
+        await expect.poll(() => page.frames().map((frame) => frame.url())).toContain(viewUrl)
         await expect(openFolder).toBeVisible()
       }
+      const readReadyMessage = () =>
+        page.evaluate(() => (window as unknown as { __managedViewReady?: unknown }).__managedViewReady)
+      await expect.poll(readReadyMessage).toEqual({
+        message: { type: "kk-studio.ide.ready", viewId: VIEW_A, bindingEpoch: epoch },
+        sourceMatches: true,
+        eventOrigin: new URL(viewUrl).origin,
+        parentOrigin: fixture.originUrl(),
+      })
+      assertFixtureBridgeOnly(fixture)
       const settings = await workbench.locator("#vscode-workbench-web-configuration").getAttribute("data-settings")
       const config = JSON.parse(settings!)
       expect(config.workspaceUri.path).toBe(workspace)
+      expect(config.productConfiguration.studioManagedView.studioOrigin).toBe(fixture.originUrl())
       if (rebind) {
         // Exercise the config that actually carries the internal restore field.
         expect(config.productConfiguration.studioManagedView.previousBindingEpoch).toBe("1")
@@ -426,6 +924,13 @@ test.describe("managed views", () => {
       })
       expect(standalone.ok()).toBe(true)
       expect(await standalone.text()).not.toContain("studioManagedView")
+
+      await page.goto(viewUrl)
+      await expect(page.getByText("Open this IDE in Studio", { exact: true })).toBeVisible()
+      expect(fixture.manifestRequests).toEqual([])
+      expect(fixture.pwaServiceWorkerRequests).toEqual([])
+      expect(fixture.pwaServiceWorkers).toEqual([])
+      assertFixtureBridgeOnly(fixture)
     })
   }
 
@@ -445,7 +950,10 @@ test.describe("managed views", () => {
     await fs.writeFile(workspaceA, JSON.stringify({ folders: [{ path: "view-a" }] }))
     await fs.writeFile(workspaceB, JSON.stringify({ folders: [{ path: "view-b" }] }))
     const draft = path.join(dirA, "draft.txt")
+    const previewHeading = "Managed bridge Markdown preview"
+    const previewFile = path.join(dirA, "bridge-preview.md")
     await fs.writeFile(draft, "original")
+    await fs.writeFile(previewFile, `# ${previewHeading}`)
 
     // Missing and wrong tokens must not reach any management operation.
     const missing = await new Promise<number>((resolve, reject) => {
@@ -473,13 +981,36 @@ test.describe("managed views", () => {
 
     const viewA = await openView(browser, address, VIEW_A, "1", workspaceA)
     const viewB = await openView(browser, address, VIEW_B, "2", workspaceB)
+    const documentPath = `/__kk/ide/view/${VIEW_A}/1/?workspace=${encodeURIComponent(workspaceA)}`
+    const studioHeaders = viewA.fixture.headers()
+    const managementHeader = { "x-kk-studio-management-token": TOKEN }
+    expect(await requestDocumentStatus(address, documentPath, studioHeaders)).toBe(401)
     expect(
-      await requestHeader(
-        address,
-        `/__kk/ide/view/${VIEW_A}/1/_static/out/browser/serviceWorker.js`,
-        "service-worker-allowed",
-      ),
-    ).toBe(`/__kk/ide/view/${VIEW_A}/1/`)
+      await requestDocumentStatus(address, documentPath, {
+        ...managementHeader,
+        "x-kk-studio-static-base": "/ide-static/test",
+      }),
+    ).toBe(400)
+    expect(
+      await requestDocumentStatus(address, documentPath, {
+        ...managementHeader,
+        "x-kk-studio-origin": studioHeaders["x-kk-studio-origin"],
+      }),
+    ).toBe(400)
+    expect(
+      await requestDocumentStatus(address, documentPath, {
+        ...managementHeader,
+        "x-kk-studio-origin": "not-an-origin",
+        "x-kk-studio-static-base": "/ide-static/test",
+      }),
+    ).toBe(400)
+    expect(
+      await requestDocumentStatus(address, documentPath, {
+        ...managementHeader,
+        "x-kk-studio-origin": studioHeaders["x-kk-studio-origin"],
+        "x-kk-studio-static-base": "/invalid-static-root",
+      }),
+    ).toBe(400)
 
     await expect
       .poll(async () => (await inspect(address, VIEW_A, "1")).resources.extensionHosts.length, { timeout: 120000 })
@@ -490,6 +1021,82 @@ test.describe("managed views", () => {
 
     await createTerminal(viewA.page)
     await createTerminal(viewB.page)
+
+    const editorFrame = viewA.page.frameLocator("iframe")
+    await editorFrame.locator(".explorer-folders-view").getByText("draft.txt", { exact: true }).dblclick()
+    await editorFrame.locator(".monaco-editor .view-lines").first().click()
+    await viewA.page.keyboard.press("Control+A")
+    await viewA.page.keyboard.type("bridge file traffic")
+    await viewA.page.keyboard.press("Control+S")
+    await expect(editorFrame.locator(".view-lines")).toContainText("bridge file traffic")
+    await expect.poll(() => fs.readFile(draft, "utf8")).toBe("bridge file traffic")
+
+    await editorFrame.locator(".explorer-folders-view").getByText("bridge-preview.md", { exact: true }).dblclick()
+    const quickInput = editorFrame.locator(".quick-input-widget")
+    await editorFrame.locator(".monaco-workbench").press("Control+Shift+P")
+    await quickInput.locator("input").fill(">Markdown: Open Preview to the Side")
+    await quickInput
+      .locator("a")
+      .filter({ hasText: /^Markdown: Open Preview to the Side$/ })
+      .click()
+    const previewContent = editorFrame
+      .frameLocator("iframe.webview.ready")
+      .frameLocator("#active-frame")
+      .getByText(previewHeading, { exact: true })
+    await expect(previewContent).toBeVisible({ timeout: 60000 })
+
+    const ideFrame = viewA.page.frames().find((frame) => frame.parentFrame() === viewA.page.mainFrame())
+    expect(ideFrame).toBeDefined()
+    const workbenchSettings = JSON.parse(
+      (await ideFrame!.locator("#vscode-workbench-web-configuration").getAttribute("data-settings"))!,
+    )
+    const ideUrl = new URL(ideFrame!.url())
+    const webviewEndpoint = new URL(workbenchSettings.webviewEndpoint, ideUrl)
+    const managedViewRoot = `/__kk/ide/view/${VIEW_A}/1/`
+    expect(["localhost", "127.0.0.1", "[::1]"].includes(webviewEndpoint.hostname)).toBe(true)
+    expect(webviewEndpoint.origin).toBe(ideUrl.origin)
+    expect(webviewEndpoint.pathname.startsWith(managedViewRoot)).toBe(true)
+    expect(webviewEndpoint.pathname).toContain("/static/out/vs/workbench/contrib/webview/browser/pre")
+    const viewStaticBase = workbenchSettings.productConfiguration.studioManagedView.viewStaticBase
+    const extensionsEndpoint = new URL(`${viewStaticBase}/extensions/`, ideUrl)
+    expect(extensionsEndpoint.href).toBe(
+      webviewEndpoint.href.replace(/out\/vs\/workbench\/contrib\/webview\/browser\/pre$/, "extensions/"),
+    )
+
+    const webviewFrame = viewA.page.frames().find((frame) => {
+      if (frame.parentFrame() !== ideFrame) {
+        return false
+      }
+      const frameUrl = new URL(frame.url())
+      return frameUrl.origin === webviewEndpoint.origin && frameUrl.pathname.startsWith(webviewEndpoint.pathname)
+    })
+    expect(webviewFrame).toBeDefined()
+    const webviewUrl = new URL(webviewFrame!.url())
+    expect(webviewUrl.hostname).toBe(webviewEndpoint.hostname)
+    expect(webviewUrl.pathname.startsWith(managedViewRoot)).toBe(true)
+
+    const readWebviewServiceWorker = () =>
+      webviewFrame!.evaluate(async () => {
+        const registrations = await navigator.serviceWorker.getRegistrations()
+        const registration = registrations.find(
+          (candidate) =>
+            candidate.active !== null && new URL(candidate.active.scriptURL).pathname.endsWith("/service-worker.js"),
+        )
+        return registration?.active
+          ? { scriptURL: registration.active.scriptURL, scope: registration.scope }
+          : undefined
+      })
+    await expect.poll(readWebviewServiceWorker, { timeout: 60000 }).toBeDefined()
+    const webviewServiceWorker = await readWebviewServiceWorker()
+    expect(webviewServiceWorker).toBeDefined()
+    const webviewWorkerUrl = new URL(webviewServiceWorker!.scriptURL)
+    const webviewWorkerScope = new URL(webviewServiceWorker!.scope)
+    expect(webviewWorkerUrl.origin).toBe(ideUrl.origin)
+    expect(webviewWorkerUrl.pathname.startsWith(`${webviewEndpoint.pathname}/`)).toBe(true)
+    expect(webviewWorkerScope.origin).toBe(ideUrl.origin)
+    expect(webviewWorkerScope.pathname.startsWith(`${webviewEndpoint.pathname}/`)).toBe(true)
+    assertFixtureBridgeOnly(viewA.fixture)
+
     await expect
       .poll(
         async () =>
@@ -556,7 +1163,7 @@ test.describe("managed views", () => {
     )
     expect(reboundB.resources.terminals).toEqual(beforeB.resources.terminals)
     expect(bPids.every((pid: number) => pidAlive(pid))).toBe(true)
-    expect(await viewB.page.locator(".monaco-workbench").isVisible()).toBe(true)
+    expect(await workbench(viewB.page).isVisible()).toBe(true)
 
     const aPids = [...reboundLiveA.resources.extensionHosts, ...reboundLiveA.resources.terminals].map(
       (resource: any) => resource.pid,
@@ -573,8 +1180,8 @@ test.describe("managed views", () => {
     // B and the shared PTY host survive A's close. The page remains live.
     expect((await inspect(address, VIEW_B, "2")).state).toBe("OPEN")
     expect(bPids.every((pid: number) => pidAlive(pid))).toBe(true)
-    expect(await viewB.page.locator(".monaco-workbench").isVisible()).toBe(true)
-    expect(await fs.readFile(draft, "utf8")).toBe("original")
+    expect(await workbench(viewB.page).isVisible()).toBe(true)
+    expect(await fs.readFile(draft, "utf8")).toBe("bridge file traffic")
 
     await viewA2.context.close()
     await viewB.context.close()
@@ -590,6 +1197,12 @@ test.describe("managed views", () => {
       await waitForPidExit(pid)
     }
     expect((await request(address, "GET", "/__kk/ide/views")).body.views).toEqual([])
+    expect(viewA2.fixture.stats.upgrades).toBeGreaterThanOrEqual(1)
+    expect(viewB.fixture.stats.upgrades).toBeGreaterThanOrEqual(1)
+    expect(viewA2.fixture.stats.bytesToUpstream).toBeGreaterThan(0)
+    expect(viewA2.fixture.stats.bytesFromUpstream).toBeGreaterThan(0)
+    expect(viewB.fixture.stats.bytesToUpstream).toBeGreaterThan(0)
+    expect(viewB.fixture.stats.bytesFromUpstream).toBeGreaterThan(0)
 
     // The code-server process tree returns to a stable shared baseline. Cycles
     // must not accumulate extension hosts or shells beyond the shared pty host.
