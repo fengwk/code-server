@@ -12,7 +12,7 @@ on:
       - kk-studio
 
 env:
-  VERSION: 4.149.0-kk.2
+  VERSION: 4.149.0-kk.3
   UPSTREAM_TAG: v4.149.0
 
 permissions:
@@ -111,7 +111,7 @@ jobs:
         run: |
           node --experimental-strip-types --test test/release-contract/managed-release.test.ts
           node --test test/release-contract/managed-release-api.test.mjs
-          node --experimental-transform-types --test test/release-contract/studio-socket.test.mjs
+          node --experimental-transform-types --test test/release-contract/studio-socket.test.mjs test/release-contract/managed-startup-theme.test.mjs
 
       - name: Compile VS Code once
         env:

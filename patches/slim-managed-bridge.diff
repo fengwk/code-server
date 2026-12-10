@@ -13,10 +13,10 @@ index 56d8b1727f2..3dc77880a64 100644
  	readonly serviceWorker?: {
 diff --git a/lib/vscode/src/vs/code/browser/workbench/studioSocket.ts b/lib/vscode/src/vs/code/browser/workbench/studioSocket.ts
 new file mode 100644
-index 00000000000..02b44d1b02d
+index 00000000000..f1e0ff0aeec
 --- /dev/null
 +++ b/lib/vscode/src/vs/code/browser/workbench/studioSocket.ts
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,141 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
@@ -33,6 +33,8 @@ index 00000000000..02b44d1b02d
 +	private inFlight = 0;
 +	private readonly timer: ReturnType<typeof setTimeout>;
 +
++	private readonly onPortClose = () => this.finish(false, false, 'Studio socket port disconnected');
++
 +	constructor(private readonly port: MessagePort, private readonly events: {
 +		open(): void;
 +		data(bytes: ArrayBuffer): void;
@@ -41,6 +43,7 @@ index 00000000000..02b44d1b02d
 +	}, openTimeout = 15_000) {
 +		port.onmessage = event => this.receive(event.data, event.ports);
 +		port.onmessageerror = () => this.abort('Invalid Studio socket message');
++		port.addEventListener('close', this.onPortClose);
 +		port.start();
 +		this.timer = setTimeout(() => this.abort('Studio socket open timed out'), openTimeout);
 +	}
@@ -67,7 +70,11 @@ index 00000000000..02b44d1b02d
 +			const bytes = this.queue.shift()!;
 +			this.inFlight = bytes.byteLength;
 +			this.queuedBytes -= this.inFlight;
-+			this.port.postMessage({ type: 'data', bytes }, [bytes]);
++			try {
++				this.port.postMessage({ type: 'data', bytes }, [bytes]);
++			} catch {
++				this.onPortClose();
++			}
 +		}
 +	}
 +
@@ -105,7 +112,11 @@ index 00000000000..02b44d1b02d
 +			if (this.state === 'open' && size === 2 && message.type === 'data' && 'bytes' in message && message.bytes instanceof ArrayBuffer && message.bytes.byteLength > 0 && message.bytes.byteLength <= maxChunk) {
 +				this.events.data(message.bytes);
 +				if (this.state === 'open') {
-+					this.port.postMessage({ type: 'ack' });
++					try {
++						this.port.postMessage({ type: 'ack' });
++					} catch {
++						this.onPortClose();
++					}
 +				}
 +				return;
 +			}
@@ -129,17 +140,48 @@ index 00000000000..02b44d1b02d
 +		this.state = 'closed';
 +		clearTimeout(this.timer);
 +		this.queue.length = this.queuedBytes = this.inFlight = 0;
-+		if (notifyPeer) {
-+			this.port.postMessage({ type: 'close' });
-+		}
 +		this.port.onmessage = this.port.onmessageerror = null;
-+		this.port.close();
++		this.port.removeEventListener('close', this.onPortClose);
++		try {
++			if (notifyPeer) {
++				this.port.postMessage({ type: 'close' });
++			}
++		} catch {
++			// The peer is gone; local cleanup must still complete.
++			clean = false;
++		} finally {
++			this.port.close();
++		}
 +		if (pending) {
 +			this.events.error(new Error(reason));
 +		}
 +		this.events.close(clean);
 +	}
 +}
+diff --git a/lib/vscode/src/vs/code/browser/workbench/workbench-dev.html b/lib/vscode/src/vs/code/browser/workbench/workbench-dev.html
+index 4422ee5616e..e4f952212ea 100644
+--- a/lib/vscode/src/vs/code/browser/workbench/workbench-dev.html
++++ b/lib/vscode/src/vs/code/browser/workbench/workbench-dev.html
+@@ -2,6 +2,7 @@
+ <!DOCTYPE html>
+ <html>
+ 	<head>
++		<style id="kk-studio-managed-startup"></style>
+ 		<script nonce="{{WORKBENCH_SCRIPT_NONCE}}">
+ 			performance.mark('code/didStartRenderer');
+ 		</script>
+diff --git a/lib/vscode/src/vs/code/browser/workbench/workbench.html b/lib/vscode/src/vs/code/browser/workbench/workbench.html
+index 1e5991f4664..05d0da52d0e 100644
+--- a/lib/vscode/src/vs/code/browser/workbench/workbench.html
++++ b/lib/vscode/src/vs/code/browser/workbench/workbench.html
+@@ -2,6 +2,7 @@
+ <!DOCTYPE html>
+ <html>
+ 	<head>
++		<style id="kk-studio-managed-startup"></style>
+ 		<script nonce="{{WORKBENCH_SCRIPT_NONCE}}">
+ 			performance.mark('code/didStartRenderer');
+ 		</script>
 diff --git a/lib/vscode/src/vs/code/browser/workbench/workbench.ts b/lib/vscode/src/vs/code/browser/workbench/workbench.ts
 index 4bb25462534..14168b8d542 100644
 --- a/lib/vscode/src/vs/code/browser/workbench/workbench.ts
@@ -231,11 +273,109 @@ index 4bb25462534..14168b8d542 100644
  		windowIndicator: config.windowIndicator ?? { label: '$(remote)', tooltip: `${product.nameShort} Web` },
  		settingsSyncOptions: config.settingsSyncOptions ? { enabled: config.settingsSyncOptions.enabled, } : undefined,
  		workspaceProvider: WorkspaceProvider.create(config),
+diff --git a/lib/vscode/src/vs/server/node/managedStartupTheme.ts b/lib/vscode/src/vs/server/node/managedStartupTheme.ts
+new file mode 100644
+index 00000000000..e1171a46b9d
+--- /dev/null
++++ b/lib/vscode/src/vs/server/node/managedStartupTheme.ts
+@@ -0,0 +1,65 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { readFile } from 'fs/promises';
++import { join } from 'path';
++
++const darkModernColors = {
++	'editor.background': '#1F1F1F',
++	'editor.foreground': '#CCCCCC',
++	'editorGroupHeader.tabsBackground': '#181818',
++	'editorGroupHeader.connectedTabsBackground': '#2B2B2B',
++	'sideBar.background': '#181818',
++	'sideBar.foreground': '#CCCCCC',
++	'statusBar.background': '#181818',
++	'statusBar.foreground': '#CCCCCC',
++};
++
++type StartupColors = Record<keyof typeof darkModernColors, string>;
++interface ManagedStartupTheme {
++	readonly name: 'Dark Modern' | 'KK Studio Dark';
++	readonly colors: StartupColors;
++}
++
++/** The staged runtime may supply this fixed asset; it is immutable for the process lifetime. */
++export function createManagedStartupThemeLoader(appRoot: string): () => Promise<ManagedStartupTheme> {
++	const file = join(appRoot, 'extensions', 'theme-defaults', 'themes', 'kk-studio-dark.json');
++	let result: Promise<ManagedStartupTheme> | undefined;
++	return () => result ??= load();
++
++	async function load(): Promise<ManagedStartupTheme> {
++		let source: string;
++		try {
++			source = await readFile(file, 'utf8');
++		} catch (error) {
++			if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
++				return { name: 'Dark Modern', colors: darkModernColors };
++			}
++			throw error;
++		}
++		function invalid(): never {
++			throw new Error(`Invalid managed startup theme: ${file}`);
++		}
++		let theme: unknown;
++		try {
++			theme = JSON.parse(source);
++		} catch {
++			invalid();
++		}
++		if (!theme || typeof theme !== 'object' || !('name' in theme) || theme.name !== 'KK Studio Dark' || !('type' in theme) || theme.type !== 'dark' || !('colors' in theme) || !theme.colors || typeof theme.colors !== 'object') {
++			return invalid();
++		}
++		const colors = { ...darkModernColors };
++		for (const key of Object.keys(colors) as (keyof StartupColors)[]) {
++			const value: unknown = (theme.colors as Record<string, unknown>)[key];
++			const format = key === 'editor.background' ? /^#[\da-f]{6}$/i : /^#[\da-f]{6}(?:[\da-f]{2})?$/i;
++			if (typeof value !== 'string' || !format.test(value)) {
++				return invalid();
++			}
++			colors[key] = value;
++		}
++		return { name: 'KK Studio Dark', colors };
++	}
++}
 diff --git a/lib/vscode/src/vs/server/node/webClientServer.ts b/lib/vscode/src/vs/server/node/webClientServer.ts
-index be7813b5855..f07534f46b9 100644
+index be7813b5855..19070b6443a 100644
 --- a/lib/vscode/src/vs/server/node/webClientServer.ts
 +++ b/lib/vscode/src/vs/server/node/webClientServer.ts
-@@ -343,17 +343,15 @@ export class WebClientServer {
+@@ -30,17 +30,7 @@ import { IExtensionManifest } from '../../platform/extensions/common/extensions.
+ import { ICSSDevelopmentService } from '../../platform/cssDev/node/cssDevService.js';
+ import { htmlAttributeEncodeValue } from '../../base/common/strings.js';
+ import { ColorScheme } from '../../platform/theme/common/theme.js';
+-
+-const managedInitialColorThemeColors = {
+-	'editor.background': '#1F1F1F',
+-	'editor.foreground': '#CCCCCC',
+-	'editorGroupHeader.tabsBackground': '#181818',
+-	'editorGroupHeader.connectedTabsBackground': '#2B2B2B',
+-	'sideBar.background': '#181818',
+-	'sideBar.foreground': '#CCCCCC',
+-	'statusBar.background': '#181818',
+-	'statusBar.foreground': '#CCCCCC',
+-};
++import { createManagedStartupThemeLoader } from './managedStartupTheme.js';
+ 
+ const textMimeType: { [ext: string]: string | undefined } = {
+ 	'.html': 'text/html',
+@@ -122,6 +112,7 @@ export async function serveFile(filePath: string, cacheControl: CacheControl, lo
+ }
+ 
+ const APP_ROOT = dirname(FileAccess.asFileUri('').fsPath);
++const loadManagedStartupTheme = createManagedStartupThemeLoader(APP_ROOT);
+ 
+ const STATIC_PATH = `/static`;
+ const MANIFEST_PATH = `/resources/server/manifest.json`;
+@@ -343,17 +334,15 @@ export class WebClientServer {
  	 * Handle HTTP requests for /
  	 */
  	private async _handleRoot(req: http.IncomingMessage, res: http.ServerResponse, parsedUrl: URL): Promise<void> {
@@ -256,7 +396,7 @@ index be7813b5855..f07534f46b9 100644
  			const queryConnectionToken = queryConnectionTokens[0];
  			// We got a connection token as a query parameter.
  			// We want to have a clean URL, so we strip it
-@@ -427,6 +425,9 @@ export class WebClientServer {
+@@ -427,6 +416,9 @@ export class WebClientServer {
  
  		const staticRoute = posix.join(basePath, this._productPath, STATIC_PATH);
  		const callbackRoute = posix.join(basePath, this._productPath, CALLBACK_PATH);
@@ -266,7 +406,7 @@ index be7813b5855..f07534f46b9 100644
  
  		const resolveWorkspaceURI = (defaultLocation?: string) => defaultLocation && URI.file(resolve(defaultLocation)).with({ scheme: Schemas.vscodeRemote, authority: remoteAuthority });
  		let studioManagedView: IProductConfiguration['studioManagedView'];
-@@ -435,11 +436,11 @@ export class WebClientServer {
+@@ -435,11 +427,11 @@ export class WebClientServer {
  			const viewId = this._getFirstHeader(req, 'x-kk-view-id');
  			const bindingEpoch = this._getFirstHeader(req, 'x-kk-binding-epoch');
  			const encodedPath = this._getFirstHeader(req, 'x-kk-workspace-path');
@@ -280,7 +420,7 @@ index be7813b5855..f07534f46b9 100644
  			const file = URI.file(Buffer.from(encodedPath, 'base64url').toString('utf8'));
  			managedWorkspaceUri = URI.from({
  				scheme: Schemas.vscodeRemote,
-@@ -449,7 +450,7 @@ export class WebClientServer {
+@@ -449,7 +441,7 @@ export class WebClientServer {
  		}
  
  		const filePath = FileAccess.asFileUri(`vs/code/browser/workbench/workbench${this._environmentService.isBuilt ? '' : '-dev'}.html`).fsPath;
@@ -289,7 +429,7 @@ index be7813b5855..f07534f46b9 100644
  			id: generateUuid(),
  			providerId: 'github',
  			accessToken: this._environmentService.args['github-auth'],
-@@ -493,6 +494,9 @@ export class WebClientServer {
+@@ -493,7 +485,11 @@ export class WebClientServer {
  		}
  
  		productConfiguration.studioManagedView = studioManagedView;
@@ -297,9 +437,22 @@ index be7813b5855..f07534f46b9 100644
 +			delete productConfiguration.serviceWorker;
 +		}
  
++		const managedTheme = managedView ? await loadManagedStartupTheme() : undefined;
  		const workbenchWebConfiguration = {
  			remoteAuthority,
-@@ -540,9 +544,9 @@ export class WebClientServer {
+ 			serverBasePath: basePath,
+@@ -513,8 +509,8 @@ export class WebClientServer {
+ 			productConfiguration,
+ 			callbackRoute: callbackRoute,
+ 			remoteStorageEnabled: this._environmentService.args['enable-remote-storage'] ? true : undefined,
+-			configurationDefaults: managedView ? { 'workbench.colorTheme': 'Dark Modern' } : undefined,
+-			initialColorTheme: managedView ? { themeType: ColorScheme.DARK, colors: managedInitialColorThemeColors } : undefined
++			configurationDefaults: managedTheme ? { 'workbench.colorTheme': managedTheme.name } : undefined,
++			initialColorTheme: managedTheme ? { themeType: ColorScheme.DARK, colors: managedTheme.colors } : undefined
+ 		};
+ 
+ 		const cookies = cookie.parse(req.headers.cookie || '');
+@@ -540,9 +536,9 @@ export class WebClientServer {
  		const values: { [key: string]: string } = {
  			WORKBENCH_WEB_CONFIGURATION: asJSON(workbenchWebConfiguration),
  			WORKBENCH_AUTH_SESSION: authSessionInfo ? asJSON(authSessionInfo) : '',
@@ -311,19 +464,23 @@ index be7813b5855..f07534f46b9 100644
  			WORKBENCH_SCRIPT_NONCE: scriptNonce,
  			BASE: rootBase,
  			VS_BASE: basePath,
-@@ -569,7 +573,10 @@ export class WebClientServer {
+@@ -569,7 +565,14 @@ export class WebClientServer {
  
  		let data;
  		try {
 -			const workbenchTemplate = (await promises.readFile(filePath)).toString();
 +			let workbenchTemplate = (await promises.readFile(filePath)).toString();
++			// The only substituted CSS value is a validated opaque hex color.
++			workbenchTemplate = workbenchTemplate.replace('<style id="kk-studio-managed-startup"></style>', managedTheme
++				? `<style id="kk-studio-managed-startup">html:not(:has(.monaco-workbench)){background-color:${managedTheme.colors['editor.background']}}</style>`
++				: '');
 +			if (managedView) {
 +				workbenchTemplate = workbenchTemplate.replace(/<link rel="manifest"[^>]*>/, '');
 +			}
  			data = renderWorkbenchTemplate(workbenchTemplate, values);
  		} catch (e) {
  			res.writeHead(404, { 'Content-Type': 'text/plain' });
-@@ -582,7 +589,9 @@ export class WebClientServer {
+@@ -582,7 +585,9 @@ export class WebClientServer {
  			'Content-Type': 'text/html',
  			'Content-Security-Policy': cspDirectives
  		};
@@ -334,6 +491,19 @@ index be7813b5855..f07534f46b9 100644
  			// At this point we know the client has a valid cookie
  			// and we want to set it prolong it to ensure that this
  			// client is valid for another 1 week at least
+diff --git a/lib/vscode/src/vs/workbench/browser/client.ts b/lib/vscode/src/vs/workbench/browser/client.ts
+index 5746968f879..7b15c0126a6 100644
+--- a/lib/vscode/src/vs/workbench/browser/client.ts
++++ b/lib/vscode/src/vs/workbench/browser/client.ts
+@@ -25,7 +25,7 @@ export class CodeServerClient extends Disposable {
+ 		const event = new CustomEvent('ide-ready');
+ 		window.dispatchEvent(event);
+ 
+-		if (parent) {
++		if (parent && !this.productService.studioManagedView) {
+ 			// Tell the parent loading has completed.
+ 			parent.postMessage({ event: 'loaded' }, '*');
+ 
 diff --git a/lib/vscode/src/vs/workbench/browser/studioNativeActions.ts b/lib/vscode/src/vs/workbench/browser/studioNativeActions.ts
 index 1591c1cf812..b502940f166 100644
 --- a/lib/vscode/src/vs/workbench/browser/studioNativeActions.ts
@@ -355,29 +525,33 @@ index 1591c1cf812..b502940f166 100644
 +		}, studioOrigin);
  	}
  }
-diff --git a/lib/vscode/src/vs/workbench/browser/web.factory.ts b/lib/vscode/src/vs/workbench/browser/web.factory.ts
-index e342f838f40..d80307e4fed 100644
---- a/lib/vscode/src/vs/workbench/browser/web.factory.ts
-+++ b/lib/vscode/src/vs/workbench/browser/web.factory.ts
-@@ -12,6 +12,7 @@ import { mark, PerformanceMark } from '../../base/common/performance.js';
- import { MenuId, MenuRegistry } from '../../platform/actions/common/actions.js';
- import { DeferredPromise } from '../../base/common/async.js';
- import { asArray } from '../../base/common/arrays.js';
-+import { mainWindow } from '../../base/browser/window.js';
- import { IProgress, IProgressCompositeOptions, IProgressDialogOptions, IProgressNotificationOptions, IProgressOptions, IProgressStep, IProgressWindowOptions } from '../../platform/progress/common/progress.js';
- import { LogLevel } from '../../platform/log/common/log.js';
- import { IEmbedderTerminalOptions } from '../services/terminal/common/embedderTerminalService.js';
-@@ -62,6 +63,10 @@ export function create(domElement: HTMLElement, options: IWorkbenchConstructionO
- 	new BrowserMain(domElement, options).open().then(workbench => {
- 		instantiatedWorkbench = workbench;
- 		workbenchPromise.complete(workbench);
-+		const view = options.productConfiguration?.studioManagedView;
-+		if (view && mainWindow.parent !== mainWindow) {
-+			mainWindow.parent.postMessage({ type: 'kk-studio.ide.ready', viewId: view.viewId, bindingEpoch: view.bindingEpoch }, view.studioOrigin);
-+		}
- 	});
+diff --git a/lib/vscode/src/vs/workbench/browser/workbench.ts b/lib/vscode/src/vs/workbench/browser/workbench.ts
+index c806624875a..e373698c545 100644
+--- a/lib/vscode/src/vs/workbench/browser/workbench.ts
++++ b/lib/vscode/src/vs/workbench/browser/workbench.ts
+@@ -38,6 +38,8 @@ import { InstantiationService } from '../../platform/instantiation/common/instan
+ import { Layout } from './layout.js';
+ import { IHostService } from '../services/host/browser/host.js';
+ import { IDialogService } from '../../platform/dialogs/common/dialogs.js';
++import { IProductService } from '../../platform/product/common/productService.js';
++import { IEditorGroupsService } from '../services/editor/common/editorGroupsService.js';
+ import { mainWindow } from '../../base/browser/window.js';
+ import { PixelRatio } from '../../base/browser/pixelRatio.js';
+ import { IHoverService, WorkbenchHoverDelegate } from '../../platform/hover/browser/hover.js';
+@@ -159,6 +161,13 @@ export class Workbench extends Layout {
  
- 	return toDisposable(() => {
+ 				// Restore
+ 				this.restore(lifecycleService);
++
++				const view = isWeb ? accessor.get(IProductService).studioManagedView : undefined;
++				if (view && mainWindow.parent !== mainWindow) {
++					void accessor.get(IEditorGroupsService).whenReady.then(() => {
++						mainWindow.parent.postMessage({ type: 'kk-studio.ide.workbench-ready', viewId: view.viewId, bindingEpoch: view.bindingEpoch }, view.studioOrigin);
++					}).catch(onUnexpectedError);
++				}
+ 			});
+ 
+ 			return instantiationService;
 diff --git a/lib/vscode/src/vs/workbench/services/extensionManagement/browser/builtinExtensionsScannerService.ts b/lib/vscode/src/vs/workbench/services/extensionManagement/browser/builtinExtensionsScannerService.ts
 index 935430f6931..ae48917fc68 100644
 --- a/lib/vscode/src/vs/workbench/services/extensionManagement/browser/builtinExtensionsScannerService.ts
@@ -395,3 +569,17 @@ index 935430f6931..ae48917fc68 100644
  			if (builtinExtensionsServiceUrl) {
  				let bundledExtensions: IBundledExtension[] = [];
  
+diff --git a/lib/vscode/src/vs/workbench/services/themes/browser/workbenchThemeService.ts b/lib/vscode/src/vs/workbench/services/themes/browser/workbenchThemeService.ts
+index 5ad7b04ec8d..f2b707439f3 100644
+--- a/lib/vscode/src/vs/workbench/services/themes/browser/workbenchThemeService.ts
++++ b/lib/vscode/src/vs/workbench/services/themes/browser/workbenchThemeService.ts
+@@ -157,7 +157,8 @@ export class WorkbenchThemeService extends Disposable implements IWorkbenchTheme
+ 		}
+ 
+ 		const defaultColorMap = colorThemeSetting === ThemeSettingDefaults.COLOR_THEME_LIGHT ? COLOR_THEME_LIGHT_INITIAL_COLORS : colorThemeSetting === ThemeSettingDefaults.COLOR_THEME_DARK ? COLOR_THEME_DARK_INITIAL_COLORS : undefined;
+-		if (!themeData) {
++		const options = environmentService.options;
++		if (!themeData && (!options?.productConfiguration?.studioManagedView || colorThemeSetting === options.configurationDefaults?.['workbench.colorTheme'])) {
+ 			const initialColorTheme = environmentService.options?.initialColorTheme;
+ 			if (initialColorTheme) {
+ 				themeData = ColorThemeData.createUnloadedThemeForThemeType(initialColorTheme.themeType, initialColorTheme.colors ?? defaultColorMap);

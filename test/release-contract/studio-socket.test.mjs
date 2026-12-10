@@ -22,7 +22,7 @@ function setup(t, timeout) {
     socket.close()
     port2.close()
   })
-  return { socket, peer: port2, received }
+  return { socket, port: port1, peer: port2, received }
 }
 
 test("open gates owned chunk sends; ACK gates the next chunk and follows delivery", { timeout: 2000 }, async (t) => {
@@ -85,6 +85,28 @@ test(
     assert.deepEqual(received, ["open", { clean: false }])
   },
 )
+
+test("a vanished peer aborts attach and tears down port listeners", { timeout: 2000 }, async (t) => {
+  const { peer, port, received } = setup(t)
+  const closed = once(port, "close")
+  peer.close()
+  await closed
+  assert.deepEqual(received, ["error", { clean: false }])
+  assert.equal(port.onmessage, null)
+  assert.equal(port.onmessageerror, null)
+})
+
+test("notification failure cannot prevent local port cleanup", { timeout: 2000 }, async (t) => {
+  const { socket, port, peer, received } = setup(t)
+  const closed = once(peer, "close")
+  port.postMessage = () => {
+    throw new Error("unavailable")
+  }
+  socket.close()
+  await closed
+  assert.deepEqual(received, ["error", { clean: false }])
+  assert.equal(port.onmessage, null)
+})
 
 test("pending peer close rejects attach without echoing", { timeout: 2000 }, async (t) => {
   const { peer, received } = setup(t)

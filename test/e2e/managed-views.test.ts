@@ -261,7 +261,10 @@ class ManagedViewFixture {
         const socket = createConnection({ host: "127.0.0.1", port: Number(target.port) })
         upstream = socket
         this.sockets.add(socket)
-        socket.once("close", () => this.sockets.delete(socket))
+        socket.once("close", () => {
+          this.sockets.delete(socket)
+          webSocket.close()
+        })
         socket.once("error", (error) => sendError(error.message))
         let response = Buffer.alloc(0)
         const onHandshake = (chunk: Buffer) => {
@@ -288,16 +291,6 @@ class ManagedViewFixture {
             pendingOffset = 0
             socket.pause()
             sendNextUpstreamData()
-          })
-          socket.once("end", () => {
-            if (webSocket.readyState === WebSocket.OPEN) {
-              webSocket.send(JSON.stringify({ type: "close" }))
-            }
-          })
-          socket.once("close", () => {
-            if (webSocket.readyState === WebSocket.OPEN) {
-              webSocket.send(JSON.stringify({ type: "close" }))
-            }
           })
           webSocket.send(JSON.stringify({ type: "open" }))
           const initialData = response.subarray(headerEnd + 4)
@@ -412,22 +405,23 @@ class ManagedViewFixture {
 
   parentDocument(): string {
     return `<!doctype html><html><body><iframe style="width:100%;height:95vh"></iframe><script>
+      window.__managedViewReadyMessages = [];
       window.addEventListener("message", (event) => {
         const frame = document.querySelector("iframe");
         if (!frame) return;
         const frameOrigin = frame.src ? new URL(frame.src).origin : "";
         const message = event.data;
-        if (event.source === frame.contentWindow && event.origin === frameOrigin && message?.type === "kk-studio.ide.ready") {
-          window.__managedViewReady = {
+        if (event.source !== frame.contentWindow || event.origin !== frameOrigin) return;
+        if (message?.type === "kk-studio.ide.workbench-ready") {
+          window.__managedViewReadyMessages.push({
             message,
             sourceMatches: event.source === frame.contentWindow,
             eventOrigin: event.origin,
             parentOrigin: location.origin,
-          };
+          });
           return;
         }
-        if (event.source !== frame.contentWindow || event.origin !== frameOrigin ||
-            message?.type !== "kk-studio.ide.connect" || typeof message.viewId !== "string" ||
+        if (message?.type !== "kk-studio.ide.connect" || typeof message.viewId !== "string" ||
             typeof message.bindingEpoch !== "string" || typeof message.reconnectionToken !== "string" ||
             typeof message.reconnect !== "boolean" || event.ports.length !== 1) return;
         const expected = new URL(frame.src);
@@ -460,7 +454,6 @@ class ManagedViewFixture {
           try { control = JSON.parse(data); } catch { return; }
           if (control.type === "open") port.postMessage({type:"open"});
           else if (control.type === "ack" && control.direction === "iframe") port.postMessage({type:"ack"});
-          else if (control.type === "close") port.postMessage({type:"close"});
           else if (control.type === "error") port.postMessage({type:"error"});
         };
         transport.onerror = () => port.postMessage({type:"error"});
@@ -847,23 +840,34 @@ test.describe("managed views", () => {
       await expect.poll(() => fixture.browserWebSocketUrls.length).toBeGreaterThan(0)
       await assertManagedViewAssets(page, fixture)
       assertFixtureBridgeOnly(fixture)
+      const readReadyMessages = () =>
+        page.evaluate(
+          () => (window as unknown as { __managedViewReadyMessages?: unknown[] }).__managedViewReadyMessages ?? [],
+        )
+      const readyMessage = (bindingEpoch: string, documentUrl: string) => ({
+        message: { type: "kk-studio.ide.workbench-ready", viewId: VIEW_A, bindingEpoch },
+        sourceMatches: true,
+        eventOrigin: new URL(documentUrl).origin,
+        parentOrigin: fixture.originUrl(),
+      })
+      await expect.poll(readReadyMessages).toEqual([readyMessage("1", initialUrl)])
       if (rebind) {
         await register(address, VIEW_A, epoch, workspace)
         await setViewFrame(page, viewUrl)
-        await expect.poll(() => page.frames().map((frame) => frame.url())).toContain(viewUrl)
         await expect(openFolder).toBeVisible()
+        await expect.poll(readReadyMessages).toEqual([readyMessage("1", initialUrl), readyMessage(epoch, viewUrl)])
       }
-      const readReadyMessage = () =>
-        page.evaluate(() => (window as unknown as { __managedViewReady?: unknown }).__managedViewReady)
-      await expect.poll(readReadyMessage).toEqual({
-        message: { type: "kk-studio.ide.ready", viewId: VIEW_A, bindingEpoch: epoch },
-        sourceMatches: true,
-        eventOrigin: new URL(viewUrl).origin,
-        parentOrigin: fixture.originUrl(),
-      })
-      assertFixtureBridgeOnly(fixture)
+      const startupStyle = workbench.locator("#kk-studio-managed-startup")
+      await expect(startupStyle).toHaveCount(1)
+      await expect(startupStyle).toContainText("html:not(:has(.monaco-workbench))")
+      const editorGroup = workbench.locator(".editor-group-container").first()
+      const editorBounds = await editorGroup.boundingBox()
+      expect(editorBounds).not.toBeNull()
+      expect(editorBounds!.width).toBeGreaterThan(0)
+      expect(editorBounds!.height).toBeGreaterThan(0)
       const settings = await workbench.locator("#vscode-workbench-web-configuration").getAttribute("data-settings")
       const config = JSON.parse(settings!)
+      expect(config.configurationDefaults["workbench.colorTheme"]).toBe("Dark Modern")
       expect(config.workspaceUri.path).toBe(workspace)
       expect(config.productConfiguration.studioManagedView.studioOrigin).toBe(fixture.originUrl())
       if (rebind) {

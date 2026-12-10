@@ -51,7 +51,21 @@ or receive the Studio connection credential.
 
 The server passes the registered workspace file to the Workbench; a managed view ignores `folder`, `workspace`, `ew`, and `payload` from the browser URL. Studio can register an empty workspace (`folders: []`) without selecting a directory. Workspace menus cannot replace that binding, but the Daemon bridge can still update workspace folders through the VS Code extension API. This is not a filesystem sandbox.
 
-Open Folder uses the VS Code picker and sends the remote URI path to Studio as-is. New Window asks Studio for another tab, and Close This Workspace (including the File menu's Close Workspace action) asks Studio to close the current tab through its normal close flow. The `kk-studio.ide.native-action` message contains only `type`, `viewId`, `bindingEpoch`, and `action`, plus `directory` for Open Folder. After a rebind, it carries the current epoch; the previous epoch stays in the workbench configuration for layout recovery. Native actions and `kk-studio.ide.ready` go to the configured Studio parent origin, which can differ from the IDE origin. Open File stays in the current editor. Standalone code-server keeps its usual commands and navigation.
+Open Folder uses the VS Code picker and sends the remote URI path to Studio as-is. New Window asks Studio for another tab, and Close This Workspace (including the File menu's Close Workspace action) asks Studio to close the current tab through its normal close flow. The `kk-studio.ide.native-action` message contains only `type`, `viewId`, `bindingEpoch`, and `action`, plus `directory` for Open Folder. After a rebind, it carries the current epoch; the previous epoch stays in the workbench configuration for layout recovery. Native actions and `kk-studio.ide.workbench-ready` go to the configured Studio parent origin, which can differ from the IDE origin. Open File stays in the current editor. Standalone code-server keeps its usual commands and navigation.
+
+## Startup appearance and readiness
+
+The managed Workbench sends `kk-studio.ide.workbench-ready` once, after its
+first layout and editor-group readiness. It does not wait for extensions.
+
+Studio may stage `lib/vscode/extensions/theme-defaults/themes/kk-studio-dark.json`
+and its `KK Studio Dark` contribution in the installed default-theme extension.
+The server caches the startup palette from that exact asset and fails the
+managed document if the asset is malformed. The fork uses Dark Modern when the
+file is absent. Native HTML uses the editor background until the workbench is
+rendered; the Workbench uses the palette only for the matching theme setting.
+No generated JS, CSS or HTML needs rewriting. Studio serves the matching
+compiled `workbench.js` and `workbench.css` from the immutable core prefix.
 
 ## Editor layout after refresh
 
@@ -154,7 +168,7 @@ nvm use
   CI=1 pnpm install --frozen-lockfile
 )
 CI=1 SKIP_SUBMODULE_DEPS=1 pnpm install --frozen-lockfile
-export VERSION=4.149.0-kk.2
+export VERSION=4.149.0-kk.3
 pnpm run build
 pnpm run build:vscode
 KEEP_MODULES=1 pnpm run release
@@ -163,6 +177,7 @@ CODE_SERVER_TEST_ENTRY="$PWD/release" pnpm run test:e2e \
   --project Chromium --retries 0 e2e/managed-workspaces.test.ts e2e/managed-views.test.ts e2e/storage.test.ts
 node --experimental-strip-types --test test/release-contract/managed-release.test.ts
 node --test test/release-contract/managed-release-api.test.mjs
+node --experimental-transform-types --test test/release-contract/studio-socket.test.mjs test/release-contract/managed-startup-theme.test.mjs
 pnpm run test:unit --coverage=false --runInBand test/unit/node/managedViews.test.ts
 ```
 
@@ -181,9 +196,9 @@ each view, rebinds one view to a higher epoch, verifies the old extension host
 exited while its terminal stayed alive, verifies the other view is unaffected,
 and closes both with PID exit evidence. It also checks normal-close dirty
 rejection, the service-worker scope, and a close-during-terminal-start race.
-The native-action cases embed the Workbench in a same-origin iframe, verify
-that URL parameters do not replace its registered workspace, and check the exact
-fields of all three messages after registration and after rebind. The iframe
+The native-action cases use a distinct parent origin, verify that URL parameters
+do not replace the registered workspace, and check the exact action and readiness
+payloads after registration and rebind. The iframe
 navigation cases exercise checkpoint recovery across a rebind and rejection
 after close and fresh registration. The storage suite
 checks both browser and remote storage, including checkpoint invalidation when a
@@ -202,7 +217,7 @@ Linux AMD64 also runs the managed workspace, managed view, and storage smoke tes
 against its packaged build; a smoke failure uploads Playwright results for that
 run attempt.
 
-To release `v4.149.0-kk.2`, first confirm the commit at the tip of `kk-studio`
+To release `v4.149.0-kk.3`, first confirm the commit at the tip of `kk-studio`
 has a successful build with all five platform artifacts. Dispatch the same
 workflow on `kk-studio` with `publish=true`. This does not rebuild or wait for an
 in-progress build: it promotes the newest successful build of that exact commit
@@ -212,11 +227,11 @@ A tag push does not trigger the workflow.
 Expected assets per target:
 
 ```text
-code-server-4.149.0-kk.2-linux-amd64.tar.gz
-code-server-4.149.0-kk.2-linux-arm64.tar.gz
-code-server-4.149.0-kk.2-windows-amd64.tar.gz
-code-server-4.149.0-kk.2-macos-amd64.tar.gz
-code-server-4.149.0-kk.2-macos-arm64.tar.gz
+code-server-4.149.0-kk.3-linux-amd64.tar.gz
+code-server-4.149.0-kk.3-linux-arm64.tar.gz
+code-server-4.149.0-kk.3-windows-amd64.tar.gz
+code-server-4.149.0-kk.3-macos-amd64.tar.gz
+code-server-4.149.0-kk.3-macos-arm64.tar.gz
 ```
 
 Each archive has a `.sha256` file and a `-source.json` file. Before publishing,
