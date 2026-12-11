@@ -599,6 +599,54 @@ index 1352f906904..ef31f2014eb 100644
  	protected override getValidator(): Promise<IVsdaValidator> {
  		return this.vsda().then(vsda => {
  			const v = new vsda.validator();
+diff --git a/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalService.ts b/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalService.ts
+index 39e6da10e42..e495fd9cdc3 100644
+--- a/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalService.ts
+@@ -20,6 +20,7 @@ import { IContextKey, IContextKeyService } from '../../../../platform/contextkey
+ import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
+ import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+ import { INotificationService } from '../../../../platform/notification/common/notification.js';
++import { IProductService } from '../../../../platform/product/common/productService.js';
+ import { ICreateContributedTerminalProfileOptions, IExtensionTerminalProfile, IPtyHostAttachTarget, IRawTerminalInstanceLayoutInfo, IRawTerminalTabLayoutInfo, IShellLaunchConfig, ITerminalBackend, ITerminalLaunchError, ITerminalLogService, ITerminalsLayoutInfo, ITerminalsLayoutInfoById, TerminalExitReason, TerminalLocation, TerminalSettingId, TitleEventSource } from '../../../../platform/terminal/common/terminal.js';
+ import { formatMessageForTerminal } from '../../../../platform/terminal/common/terminalStrings.js';
+ import { iconForeground } from '../../../../platform/theme/common/colorRegistry.js';
+@@ -184,6 +185,7 @@ export class TerminalService extends Disposable implements ITerminalService {
+ 		@IInstantiationService private _instantiationService: IInstantiationService,
+ 		@IRemoteAgentService private _remoteAgentService: IRemoteAgentService,
+ 		@IConfigurationService private readonly _configurationService: IConfigurationService,
++		@IProductService private readonly _productService: IProductService,
+ 		@IWorkbenchEnvironmentService private readonly _environmentService: IWorkbenchEnvironmentService,
+ 		@ITerminalConfigurationService private readonly _terminalConfigurationService: ITerminalConfigurationService,
+ 		@ITerminalEditorService private readonly _terminalEditorService: ITerminalEditorService,
+@@ -571,7 +573,15 @@ export class TerminalService extends Disposable implements ITerminalService {
+ 		this._register(this.onDidChangeInstances(() => this._saveState()));
+ 		// The state must be updated when the terminal is relaunched, otherwise the persistent
+ 		// terminal ID will be stale and the process will be leaked.
+-		this._register(this.onAnyInstanceProcessIdReady(() => this._saveState()));
++		this._register(this.onAnyInstanceProcessIdReady(() => {
++			// Studio can fence this connection as soon as the shell is usable. Publish
++			// the new PTY ID before the debounce window, while the binding is still live.
++			if (this._productService.studioManagedView) {
++				this._saveStateNow();
++			} else {
++				this._saveState();
++			}
++		}));
+ 		this._register(this.onAnyInstanceTitleChange(instance => this._updateTitle(instance)));
+ 		this._register(this.onAnyInstanceIconChange(e => this._updateIcon(e.instance, e.userInitiated)));
+ 	}
+@@ -732,6 +742,10 @@ export class TerminalService extends Disposable implements ITerminalService {
+ 
+ 	@debounce(500)
+ 	private _saveState(): void {
++		this._saveStateNow();
++	}
++
++	private _saveStateNow(): void {
+ 		// Avoid saving state when shutting down as that would override process state to be revived
+ 		if (this._isShuttingDown) {
+ 			return;
 diff --git a/lib/vscode/src/vs/workbench/services/themes/browser/workbenchThemeService.ts b/lib/vscode/src/vs/workbench/services/themes/browser/workbenchThemeService.ts
 index 5ad7b04ec8d..f2b707439f3 100644
 --- a/lib/vscode/src/vs/workbench/services/themes/browser/workbenchThemeService.ts

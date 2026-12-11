@@ -975,6 +975,45 @@ test.describe("managed views", () => {
     })
   }
 
+  test("parent reload reattaches the same running terminal", async ({ codeServer, browser }) => {
+    const address = await codeServer.address()
+    const root = await codeServer.workspaceDir
+    const workspace = path.join(root, "terminal-reload.code-workspace")
+    await fs.writeFile(workspace, JSON.stringify({ folders: [{ path: root }] }))
+    await register(address, VIEW_A, "1", workspace)
+    const { context, page } = await openView(browser, address, VIEW_A, "1", workspace)
+    let epoch = "1"
+    const runInTerminal = async (command: string) => {
+      await page.frameLocator("iframe").locator("textarea.xterm-helper-textarea").focus()
+      await page.keyboard.insertText(command)
+      await page.keyboard.press("Enter")
+    }
+    const readMarker = (name: string) => fs.readFile(path.join(root, name), "utf8").catch(() => "")
+    try {
+      await createTerminal(page)
+      await runInTerminal(
+        `cd ${JSON.stringify(root)}; export KK_TERMINAL_MARKER=retained; printf '%s' "$$" > before.pid`,
+      )
+      await expect.poll(() => readMarker("before.pid")).toMatch(/^\d+$/)
+      const pid = Number(await readMarker("before.pid"))
+      // Studio fences the old binding before navigating the parent to the replacement.
+      await register(address, VIEW_A, "2", workspace)
+      epoch = "2"
+      await page.reload()
+      await setViewFrame(page, `${address}/__kk/ide/view/${VIEW_A}/${epoch}/`)
+      await workbench(page).waitFor({ state: "visible", timeout: 120000 })
+      expect(pidAlive(pid)).toBe(true)
+      await focusRestoredTerminal(page)
+      await runInTerminal(`cd ${JSON.stringify(root)}; printf '%s:%s' "$$" "$KK_TERMINAL_MARKER" > after.pid`)
+      await expect.poll(() => readMarker("after.pid")).toMatch(/^\d+:/)
+      expect(await readMarker("after.pid")).toBe(`${pid}:retained`)
+      expect((await inspect(address, VIEW_A, epoch)).resources.terminals).toEqual([expect.objectContaining({ pid })])
+    } finally {
+      await context.close()
+      expect((await close(address, VIEW_A, epoch)).body.state).toBe("CLOSED")
+    }
+  })
+
   test("real extension hosts and terminals are isolated per view and close with exit evidence", async ({
     codeServer,
     browser,
