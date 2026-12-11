@@ -569,6 +569,36 @@ index 935430f6931..ae48917fc68 100644
  			if (builtinExtensionsServiceUrl) {
  				let bundledExtensions: IBundledExtension[] = [];
  
+diff --git a/lib/vscode/src/vs/platform/sign/browser/signService.ts b/lib/vscode/src/vs/platform/sign/browser/signService.ts
+index 1352f906904..ef31f2014eb 100644
+--- a/lib/vscode/src/vs/platform/sign/browser/signService.ts
++++ b/lib/vscode/src/vs/platform/sign/browser/signService.ts
+@@ -9,7 +9,7 @@ import { mainWindow } from '../../../base/browser/window.js';
+ import { memoize } from '../../../base/common/decorators.js';
+ import { IProductService } from '../../product/common/productService.js';
+ import { AbstractSignService, IVsdaValidator } from '../common/abstractSignService.js';
+-import { ISignService } from '../common/sign.js';
++import { IMessage, ISignService } from '../common/sign.js';
+ 
+ declare namespace vsdaWeb {
+ 	export function sign(salted_message: string): string;
+@@ -41,6 +41,16 @@ export class SignService extends AbstractSignService implements ISignService {
+ 	constructor(@IProductService private readonly productService: IProductService) {
+ 		super();
+ 	}
++	// Studio's managed code-server distribution does not ship VSDA. Use the
++	// unsigned handshake supported by that server without fetching missing assets.
++	override async createNewMessage(value: string): Promise<IMessage> {
++		return this.productService.studioManagedView ? { id: '', data: value } : super.createNewMessage(value);
++	}
++
++	override async sign(value: string): Promise<string> {
++		return this.productService.studioManagedView ? value : super.sign(value);
++	}
++
+ 	protected override getValidator(): Promise<IVsdaValidator> {
+ 		return this.vsda().then(vsda => {
+ 			const v = new vsda.validator();
 diff --git a/lib/vscode/src/vs/workbench/services/themes/browser/workbenchThemeService.ts b/lib/vscode/src/vs/workbench/services/themes/browser/workbenchThemeService.ts
 index 5ad7b04ec8d..f2b707439f3 100644
 --- a/lib/vscode/src/vs/workbench/services/themes/browser/workbenchThemeService.ts

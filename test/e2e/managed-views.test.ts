@@ -12,6 +12,21 @@ import { CodeServer } from "./models/CodeServer"
 const TOKEN = "e2e-managed-view-token"
 const VIEW_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 const VIEW_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+const CORE_ASSET_BASE = "/ide-static/test/lib/vscode/"
+// Browser dependency subtrees staged by Studio for this smoke flow, not arbitrary host modules.
+const CORE_ASSET_PATHS = [
+  "out/",
+  "node_modules/vscode-oniguruma/release/",
+  "node_modules/vscode-textmate/release/",
+  "node_modules/@xterm/xterm/lib/",
+  ...["clipboard", "image", "ligatures", "progress", "search", "serialize", "unicode11", "webgl"].map(
+    (name) => `node_modules/@xterm/addon-${name}/lib/`,
+  ),
+].map((relative) => CORE_ASSET_BASE + relative)
+
+function isCoreAsset(pathname: string): boolean {
+  return CORE_ASSET_PATHS.some((prefix) => pathname.startsWith(prefix))
+}
 
 interface ApiResult {
   status: number
@@ -35,7 +50,7 @@ async function launchFixturePage(page: Page, fixture: ManagedViewFixture, landin
   activeFixtures.add(fixture)
   await proxyManagedDocument(page, fixture, landingUrl ? new URL(landingUrl).origin : origin)
   page.on("websocket", (webSocket) => fixture.browserWebSocketUrls.push(webSocket.url()))
-  page.on("request", (request) => {
+  page.context().on("request", (request) => {
     const url = new URL(request.url())
     if (url.pathname.includes("/ide-static/")) {
       fixture.staticAssetUrls.push(url.href)
@@ -60,8 +75,11 @@ async function proxyManagedDocument(page: Page, fixture: ManagedViewFixture, stu
   await page.route("**/*", async (route) => {
     const request = route.request()
     const { pathname, search } = new URL(request.url())
-    if (pathname.startsWith("/ide-static/test/lib/vscode/out/")) {
+    if (isCoreAsset(pathname)) {
       const response = await route.fetch({ url: `${fixture.originUrl()}${pathname}${search}` })
+      if (!response.ok()) {
+        fixture.staticAssetErrors.push(`${response.status()} ${pathname}`)
+      }
       await route.fulfill({ response })
       return
     }
@@ -114,11 +132,11 @@ async function assertManagedViewAssets(page: Page, fixture: ManagedViewFixture):
   const ideOrigin = new URL(ideFrame!.url()).origin
   expect(fixture.staticAssetUrls.length).toBeGreaterThan(0)
   expect(
-    fixture.staticAssetUrls.every((assetUrl) => {
+    fixture.staticAssetUrls.filter((assetUrl) => {
       const url = new URL(assetUrl)
-      return url.origin === ideOrigin && url.pathname.startsWith("/ide-static/test/lib/vscode/out/")
+      return url.origin !== ideOrigin || !isCoreAsset(url.pathname)
     }),
-  ).toBe(true)
+  ).toEqual([])
   const pwaRegistrations = await ideFrame!.evaluate(async () => {
     if (!("serviceWorker" in navigator)) {
       return []
@@ -163,11 +181,12 @@ class ManagedViewFixture {
     __dirname,
     "../..",
     process.env.CODE_SERVER_TEST_ENTRY ?? ".",
-    "lib/vscode/out",
+    "lib/vscode",
   )
   public readonly browserWebSocketUrls: string[] = []
   public readonly managementTokenPaths: string[] = []
   public readonly staticAssetUrls: string[] = []
+  public readonly staticAssetErrors: string[] = []
   public readonly manifestRequests: string[] = []
   public readonly pwaServiceWorkerRequests: string[] = []
   public readonly pwaServiceWorkers: string[] = []
@@ -181,9 +200,8 @@ class ManagedViewFixture {
         res.end(this.parentDocument())
         return
       }
-      const prefix = "/ide-static/test/lib/vscode/out/"
-      if (pathname.startsWith(prefix)) {
-        void this.serveCoreAsset(pathname.slice(prefix.length), res)
+      if (isCoreAsset(pathname)) {
+        void this.serveCoreAsset(pathname.slice(CORE_ASSET_BASE.length), res)
         return
       }
       res.writeHead(404).end()
@@ -663,11 +681,27 @@ test.describe("managed views", () => {
     },
   })
 
-  test.afterEach(async ({ codeServer }) => {
+  test.afterEach(async ({ codeServer }, testInfo) => {
+    const staticPaths = new Set<string>()
+    const staticErrors: string[] = []
     for (const fixture of activeFixtures) {
+      for (const url of fixture.staticAssetUrls) {
+        const { pathname } = new URL(url)
+        staticPaths.add(pathname)
+        if (!isCoreAsset(pathname)) {
+          staticErrors.push(`Unexpected static asset: ${pathname}`)
+        }
+      }
+      staticErrors.push(...fixture.staticAssetErrors)
       await fixture.close()
     }
     activeFixtures.clear()
+    if (staticPaths.size > 0) {
+      await testInfo.attach("managed-static-paths.txt", {
+        body: [...staticPaths].sort().join("\n") + "\n",
+        contentType: "text/plain",
+      })
+    }
     const root = await codeServer.pid()
     const children = await descendantPids(root)
     await codeServer.close()
@@ -675,6 +709,7 @@ test.describe("managed views", () => {
     for (const pid of children) {
       await waitForPidExit(pid)
     }
+    expect(staticErrors).toEqual([])
   })
 
   for (const rebind of [true, false]) {
@@ -733,7 +768,7 @@ test.describe("managed views", () => {
           }
         }, viewPath)
         const mount = async () => {
-          await setViewFrame(page, `${host}${viewPath}`)
+          await setViewFrame(page, new URL(viewPath, host).href)
           const workbench = page.frameLocator("iframe")
           await expect(workbench.locator(".monaco-workbench")).toBeVisible({ timeout: 120000 })
           await expect(workbench.locator(".explorer-folders-view").getByText(file, { exact: true })).toBeVisible({
@@ -861,7 +896,7 @@ test.describe("managed views", () => {
       }
       const startupStyle = workbench.locator("#kk-studio-managed-startup")
       await expect(startupStyle).toHaveCount(1)
-      await expect(startupStyle).toContainText("html:not(:has(.monaco-workbench))")
+      expect(await startupStyle.textContent()).toContain("html:not(:has(.monaco-workbench))")
       const editorGroup = workbench.locator(".editor-group-container").first()
       const editorBounds = await editorGroup.boundingBox()
       expect(editorBounds).not.toBeNull()
@@ -1030,11 +1065,12 @@ test.describe("managed views", () => {
 
     const editorFrame = viewA.page.frameLocator("iframe")
     await editorFrame.locator(".explorer-folders-view").getByText("draft.txt", { exact: true }).dblclick()
-    await editorFrame.locator(".monaco-editor .view-lines").first().click()
+    const draftLines = editorFrame.locator(".editor-group-container.active .editor-instance .view-lines:visible")
+    await draftLines.click()
     await viewA.page.keyboard.press("Control+A")
     await viewA.page.keyboard.type("bridge file traffic")
     await viewA.page.keyboard.press("Control+S")
-    await expect(editorFrame.locator(".view-lines")).toContainText("bridge file traffic")
+    await expect(draftLines).toContainText("bridge file traffic")
     await expect.poll(() => fs.readFile(draft, "utf8")).toBe("bridge file traffic")
 
     await editorFrame.locator(".explorer-folders-view").getByText("bridge-preview.md", { exact: true }).dblclick()
