@@ -647,7 +647,9 @@ test.describe("managed views", () => {
 
   // Each test closes its process to prove cleanup; the next test needs a new server and data directory.
   test.use({
-    codeServer: async (_fixtures, use, testInfo) => {
+    // Playwright rejects fixture factories whose first parameter is not an object pattern.
+    // eslint-disable-next-line no-empty-pattern
+    codeServer: async ({}, use, testInfo) => {
       await use(
         new CodeServer(
           testInfo.title,
