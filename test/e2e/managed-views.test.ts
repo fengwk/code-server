@@ -425,7 +425,7 @@ class ManagedViewFixture {
     return `<!doctype html><html><body><iframe style="width:100%;height:95vh"></iframe><script>
       window.__managedViewReadyMessages = [];
       window.addEventListener("message", (event) => {
-        const frame = document.querySelector("iframe");
+        const frame = [...document.querySelectorAll("iframe")].find((iframe) => iframe.contentWindow === event.source);
         if (!frame) return;
         const frameOrigin = frame.src ? new URL(frame.src).origin : "";
         const message = event.data;
@@ -579,9 +579,16 @@ async function openView(
   return { context, page, fixture }
 }
 
-async function createTerminal(page: Page): Promise<void> {
-  await workbench(page).click({ position: { x: 400, y: 20 } })
+async function openCommandPalette(page: Page): Promise<void> {
+  const group = workbench(page).locator(".editor-group-container.active")
+  if (!(await group.evaluate((element) => element.ownerDocument.hasFocus()))) {
+    await group.click({ position: { x: 5, y: 5 } })
+  }
   await page.keyboard.press("Control+Shift+P")
+}
+
+async function createTerminal(page: Page): Promise<void> {
+  await openCommandPalette(page)
   await page.frameLocator("iframe").locator(".quick-input-widget input").waitFor({ state: "visible", timeout: 30000 })
   await page.keyboard.type("Terminal: Create New Terminal", { delay: 20 })
   await page.keyboard.press("Enter")
@@ -592,8 +599,7 @@ async function createTerminal(page: Page): Promise<void> {
 }
 
 async function focusRestoredTerminal(page: Page): Promise<void> {
-  await workbench(page).click({ position: { x: 400, y: 20 } })
-  await page.keyboard.press("Control+Shift+P")
+  await openCommandPalette(page)
   await page.frameLocator("iframe").locator(".quick-input-widget input").waitFor({ state: "visible", timeout: 30000 })
   await page.keyboard.type("Terminal: Focus Terminal", { delay: 20 })
   await page.keyboard.press("Enter")
@@ -710,6 +716,74 @@ test.describe("managed views", () => {
       await waitForPidExit(pid)
     }
     expect(staticErrors).toEqual([])
+  })
+
+  test("a background welcome editor does not steal focus from the other managed view", async ({
+    codeServer,
+    page,
+  }, testInfo) => {
+    const address = await codeServer.address()
+    const root = await codeServer.workspaceDir
+    const workspace = path.join(root, "focus.code-workspace")
+    await fs.writeFile(
+      workspace,
+      JSON.stringify({ folders: [{ path: root }], settings: { "workbench.startupEditor": "welcomePage" } }),
+    )
+    const firstWorkspace = path.join(root, "first.code-workspace")
+    await fs.writeFile(firstWorkspace, JSON.stringify({ folders: [{ path: root }] }))
+    await register(address, VIEW_A, "1", firstWorkspace)
+    await register(address, VIEW_B, "1", workspace)
+    const fixture = new ManagedViewFixture(address)
+    await page.addInitScript((peerId) => {
+      if (!location.pathname.includes(peerId)) {
+        return
+      }
+      const focus = HTMLElement.prototype.focus
+      HTMLElement.prototype.focus = function (options?: FocusOptions) {
+        const hadFocus = document.hasFocus()
+        focus.call(this, options)
+        if (!hadFocus && document.hasFocus()) {
+          document.documentElement.dataset.focusSteal = new Error(`Focus transferred to ${this.className}`).stack
+        }
+      }
+    }, VIEW_B)
+    const parentOrigin = await launchFixturePage(page, fixture)
+    expect(parentOrigin).not.toBe(new URL(address).origin)
+    const viewUrl = (id: string, file: string) =>
+      `${address}/__kk/ide/view/${id}/1/?workspace=${encodeURIComponent(file)}`
+    await setViewFrame(page, viewUrl(VIEW_A, firstWorkspace))
+    const first = page.frameLocator("iframe").first()
+    const quickInput = first.locator(".quick-input-widget input")
+    await page.locator("iframe").evaluate((frame: HTMLIFrameElement) => (frame.style.width = "48%"))
+    await first.locator(".editor-group-container.active").click({ position: { x: 5, y: 5 }, timeout: 30000 })
+    await page.keyboard.press("F1")
+    await expect(quickInput).toBeFocused()
+
+    const peerUrl = viewUrl(VIEW_B, workspace)
+    await page.evaluate((src) => {
+      const peer = document.createElement("iframe")
+      peer.id = "peer"
+      peer.style.cssText = "width: 48%; height: 95vh"
+      peer.src = src
+      document.body.append(peer)
+    }, peerUrl)
+    const peer = page.frameLocator("#peer")
+    const welcome = peer.locator(".gettingStartedContainer")
+    await expect(welcome.locator(".gettingStartedSlideCategories")).toBeVisible({ timeout: 30000 })
+    const focusSteal = await peer.locator("html").getAttribute("data-focus-steal")
+    if (focusSteal) {
+      await testInfo.attach("background-focus-stack.txt", { body: focusSteal, contentType: "text/plain" })
+    }
+    expect({
+      focusSteal,
+      firstFrameFocused: await page.evaluate(() => document.activeElement === document.querySelector("iframe")),
+      quickInputVisible: await quickInput.isVisible(),
+    }).toEqual({ focusSteal: null, firstFrameFocused: true, quickInputVisible: true })
+    await expect(quickInput).toBeFocused()
+
+    await welcome.click({ position: { x: 5, y: 5 } })
+    await page.keyboard.press("F1")
+    await expect(peer.locator(".quick-input-widget input")).toBeFocused()
   })
 
   for (const rebind of [true, false]) {
@@ -915,8 +989,8 @@ test.describe("managed views", () => {
       const quickInput = workbench.locator(".quick-input-widget")
       const input = quickInput.locator("input")
       const runCommand = async (title: string) => {
-        await workbench.locator(".monaco-workbench").press("Control+Shift+P")
-        await expect(input).toBeVisible()
+        await openCommandPalette(page)
+        await expect(input).toBeFocused()
         await input.fill(`>${title}`)
         const label = title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
         await quickInput
@@ -940,6 +1014,7 @@ test.describe("managed views", () => {
       await expect(targetFolder).toBeHidden()
       await quickInput.getByRole("button", { name: "OK", exact: true }).click()
       await expect.poll(() => messages.length).toBe(1)
+      await expect(quickInput).toBeHidden()
       await runCommand("New Window")
       await runCommand("Close This Workspace")
       await expect.poll(() => messages.length).toBe(3)
@@ -1013,7 +1088,7 @@ test.describe("managed views", () => {
           { pid: expect.any(Number), folders: [initial], storage: expect.any(String), viewId: VIEW_A, epoch: "1" },
         ])
       const [original] = await readReports("activations.jsonl")
-      await workbench(page).press("Control+Shift+P")
+      await openCommandPalette(page)
       const quickInput = page.frameLocator("iframe").locator(".quick-input-widget")
       await quickInput.locator("input").fill(">Test: Replace Managed Directory")
       await quickInput.getByText("Test: Replace Managed Directory", { exact: true }).click()
@@ -1171,7 +1246,7 @@ test.describe("managed views", () => {
 
     await editorFrame.locator(".explorer-folders-view").getByText("bridge-preview.md", { exact: true }).dblclick()
     const quickInput = editorFrame.locator(".quick-input-widget")
-    await editorFrame.locator(".monaco-workbench").press("Control+Shift+P")
+    await openCommandPalette(viewA.page)
     await quickInput.locator("input").fill(">Markdown: Open Preview to the Side")
     await quickInput
       .locator("a")

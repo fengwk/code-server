@@ -525,6 +525,82 @@ index 1591c1cf812..b502940f166 100644
 +		}, studioOrigin);
  	}
  }
+diff --git a/lib/vscode/src/vs/workbench/browser/layout.ts b/lib/vscode/src/vs/workbench/browser/layout.ts
+--- a/lib/vscode/src/vs/workbench/browser/layout.ts
++++ b/lib/vscode/src/vs/workbench/browser/layout.ts
+@@ -55,6 +55,7 @@
+ import { ITelemetryService } from '../../platform/telemetry/common/telemetry.js';
+ import { IAuxiliaryWindowService } from '../services/auxiliaryWindow/browser/auxiliaryWindowService.js';
+ import { CodeWindow, mainWindow } from '../../base/browser/window.js';
++import { IProductService } from '../../platform/product/common/productService.js';
+ import { localize } from '../../nls.js';
+ 
+ //#region Layout Implementation
+@@ -358,6 +359,7 @@
+ 	private chatPartPosition: Position.LEFT | Position.RIGHT | undefined;
+ 
+ 	private environmentService!: IBrowserWorkbenchEnvironmentService;
++	private productService!: IProductService;
+ 	private extensionService!: IExtensionService;
+ 	private configurationService!: IConfigurationService;
+ 	private storageService!: IStorageService;
+@@ -393,6 +395,7 @@
+ 
+ 		// Services
+ 		this.environmentService = accessor.get(IBrowserWorkbenchEnvironmentService);
++		this.productService = accessor.get(IProductService);
+ 		this.configurationService = accessor.get(IConfigurationService);
+ 		this.hostService = accessor.get(IHostService);
+ 		this.contextService = accessor.get(IWorkspaceContextService);
+@@ -1311,12 +1314,14 @@
+ 
+ 		// Await for promises that we recorded to update
+ 		// our ready and restored states properly.
++		// Recheck when each restore completes: another Studio pane may now have focus.
++		const canRestoreFocus = () => !this.productService.studioManagedView || mainWindow.document.hasFocus();
+ 		Promises.settled(layoutReadyPromises).finally(() => {
+ 
+ 			// Focus the active maximized part in case we have
+ 			// not yet focused a specific element and panel
+ 			// or auxiliary bar are maximized.
+-			if (getActiveElement() === mainWindow.document.body && (this.isPanelMaximized() || this.isAuxiliaryBarMaximized())) {
++			if (canRestoreFocus() && getActiveElement() === mainWindow.document.body && (this.isPanelMaximized() || this.isAuxiliaryBarMaximized())) {
+ 				this.focus();
+ 			}
+ 
+@@ -1324,6 +1329,7 @@
+ 
+ 			Promises.settled(layoutRestoredPromises).finally(() => {
+ 				if (
++					canRestoreFocus() &&
+ 					this.editorService.editors.length === 0 && 			// no editors opened or restored
+ 					this.isVisible(Parts.AUXILIARYBAR_PART) && 			// auxiliary bar is visible
+ 					!this.hasFocus(Parts.AUXILIARYBAR_PART) && 			// auxiliary bar does not have focus yet
+diff --git a/lib/vscode/src/vs/workbench/browser/parts/editor/editorParts.ts b/lib/vscode/src/vs/workbench/browser/parts/editor/editorParts.ts
+--- a/lib/vscode/src/vs/workbench/browser/parts/editor/editorParts.ts
++++ b/lib/vscode/src/vs/workbench/browser/parts/editor/editorParts.ts
+@@ -38,6 +38,7 @@
+ import { EditorPartModalVisibleContext } from '../../../common/contextkeys.js';
+ import { ILifecycleService } from '../../../services/lifecycle/common/lifecycle.js';
+ import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
++import { IProductService } from '../../../../platform/product/common/productService.js';
+ import { IEditorTransferVeto, showEditorTransferVeto } from './editorTransferVeto.js';
+ 
+ function isInPartGrid(element: Element | null): boolean {
+@@ -626,8 +627,11 @@
+ 			}
+ 		}
+ 
+-		const mostRecentActivePart = this.mostRecentActiveParts.at(0);
+-		mostRecentActivePart?.activeGroup.focus();
++		const managedView = this.instantiationService.invokeFunction(accessor => accessor.get(IProductService).studioManagedView);
++		if (!managedView || mainWindow.document.hasFocus()) {
++			const mostRecentActivePart = this.mostRecentActiveParts.at(0);
++			mostRecentActivePart?.activeGroup.focus();
++		}
+ 
+ 		this._isReady = true;
+ 		this.whenReadyPromise.complete();
 diff --git a/lib/vscode/src/vs/workbench/browser/workbench.ts b/lib/vscode/src/vs/workbench/browser/workbench.ts
 index c806624875a..e373698c545 100644
 --- a/lib/vscode/src/vs/workbench/browser/workbench.ts
@@ -690,6 +766,20 @@ index 1318120..40c4deb 100644
  			this._protocol.send(createMessageOfType(MessageType.Terminate));
  			this._protocol.sendDisconnect();
  			this._hasDisconnected = true;
+diff --git a/lib/vscode/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.ts b/lib/vscode/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.ts
+--- a/lib/vscode/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.ts
++++ b/lib/vscode/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.ts
+@@ -1934,6 +1934,10 @@
+ 	}
+ 
+ 	override focus() {
++		if (this.productService.studioManagedView && !this.container.ownerDocument.hasFocus()) {
++			return;
++		}
++
+ 		super.focus();
+ 
+ 		const active = this.container.ownerDocument.activeElement;
 diff --git a/lib/vscode/src/vs/workbench/services/lifecycle/browser/lifecycleService.ts b/lib/vscode/src/vs/workbench/services/lifecycle/browser/lifecycleService.ts
 index 9298677..cf933c5 100644
 --- a/lib/vscode/src/vs/workbench/services/lifecycle/browser/lifecycleService.ts
