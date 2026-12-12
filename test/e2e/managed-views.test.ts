@@ -192,6 +192,9 @@ class ManagedViewFixture {
   public readonly pwaServiceWorkers: string[] = []
   public readonly stats = { upgrades: 0, bytesToUpstream: 0, bytesFromUpstream: 0 }
 
+  public interruptExtensionHost = false
+  public interrupted = false
+
   constructor(private readonly codeServerAddress: string) {
     this.server = http.createServer((req, res) => {
       const pathname = new URL(req.url ?? "/", this.origin).pathname
@@ -221,6 +224,8 @@ class ManagedViewFixture {
       this.webSockets.add(webSocket)
       webSocket.once("close", () => this.webSockets.delete(webSocket))
       let attached = false
+      let dropReply = false
+      let handshake: Buffer | undefined = this.interruptExtensionHost ? Buffer.alloc(0) : undefined
       let upstream: Socket | undefined
       let waitingForUpstreamAck = false
       let pendingUpstreamData: Buffer | undefined
@@ -300,6 +305,12 @@ class ManagedViewFixture {
           }
           this.stats.upgrades++
           socket.on("data", (data) => {
+            if (dropReply) {
+              // The server saw the request, but Studio switched routes before the reply reached the port.
+              this.interrupted = true
+              webSocket.close()
+              return
+            }
             this.stats.bytesFromUpstream += data.length
             if (pendingUpstreamData) {
               socket.destroy(new Error("Unexpected unacknowledged upstream data"))
@@ -352,6 +363,28 @@ class ManagedViewFixture {
             return
           }
           const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer)
+          if (handshake && this.interruptExtensionHost) {
+            // PersistentProtocol frames may span bridge chunks: type, id, ack, big-endian length, body.
+            handshake = Buffer.concat([handshake, bytes])
+            while (handshake.length >= 13) {
+              const end = 13 + handshake.readUInt32BE(9)
+              if (handshake.length < end) {
+                break
+              }
+              if (handshake[0] === 2) {
+                const request = JSON.parse(handshake.toString("utf8", 13, end))
+                if (request.type === "connectionType") {
+                  handshake = undefined
+                  if (request.desiredConnectionType === 2) {
+                    this.interruptExtensionHost = false
+                    dropReply = true
+                  }
+                  break
+                }
+              }
+              handshake = handshake.subarray(end)
+            }
+          }
           this.stats.bytesToUpstream += bytes.length
           upstream.write(bytes, (error) => {
             if (error) {
@@ -1103,6 +1136,42 @@ test.describe("managed views", () => {
       expect(successor.pid).not.toBe(original.pid)
     } finally {
       await context.close()
+      expect((await close(address, VIEW_A, "1")).body.state).toBe("CLOSED")
+    }
+  })
+
+  test("route switch during the initial extension host handshake recovers activation and terminal", async ({
+    codeServer,
+    page,
+  }) => {
+    const root = await codeServer.workspaceDir
+    const workspace = path.join(root, "switch.code-workspace")
+    await fs.writeFile(workspace, JSON.stringify({ folders: [{ path: root }] }))
+    await fs.cp(
+      path.join(__dirname, "extensions/managed-directory-extension"),
+      path.join(root, "extensions/coder.managed-directory-extension-0.0.1"),
+      { recursive: true },
+    )
+    const address = await codeServer.address()
+    await register(address, VIEW_A, "1", workspace)
+    const fixture = new ManagedViewFixture(address)
+    fixture.interruptExtensionHost = true
+    await launchFixturePage(page, fixture)
+    await setViewFrame(page, `${address}/__kk/ide/view/${VIEW_A}/1/?workspace=${encodeURIComponent(workspace)}`)
+    try {
+      await expect.poll(() => fixture.interrupted, { timeout: 30000 }).toBe(true)
+      await expect.poll(() => fs.readdir(root), { timeout: 15000 }).toContain("activations.jsonl")
+      const activation = JSON.parse(await fs.readFile(path.join(root, "activations.jsonl"), "utf8"))
+      expect(activation).toMatchObject({ viewId: VIEW_A, epoch: "1", folders: [root] })
+      expect(pidAlive(activation.pid)).toBe(true)
+      await createTerminal(page)
+      await page.frameLocator("iframe").locator("textarea.xterm-helper-textarea").focus()
+      await page.keyboard.insertText(`printf recovered > ${JSON.stringify(path.join(root, "switch.marker"))}`)
+      await page.keyboard.press("Enter")
+      await expect.poll(() => fs.readdir(root)).toContain("switch.marker")
+      expect(await fs.readFile(path.join(root, "switch.marker"), "utf8")).toBe("recovered")
+      assertFixtureBridgeOnly(fixture)
+    } finally {
       expect((await close(address, VIEW_A, "1")).body.state).toBe("CLOSED")
     }
   })

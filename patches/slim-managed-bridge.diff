@@ -913,6 +913,191 @@ index 9298677..cf933c5 100644
  		this._onDidShutdown.fire();
  	}
  
+diff --git a/lib/vscode/src/vs/platform/remote/common/remoteAgentConnection.ts b/lib/vscode/src/vs/platform/remote/common/remoteAgentConnection.ts
+--- a/lib/vscode/src/vs/platform/remote/common/remoteAgentConnection.ts
++++ b/lib/vscode/src/vs/platform/remote/common/remoteAgentConnection.ts
+@@ -114,3 +114,3 @@
+ 
+-	constructor(timeoutCancellationToken: CancellationToken) {
++	constructor(timeoutCancellationToken: CancellationToken, protocol?: PersistentProtocol) {
+ 		this._state = 'pending';
+@@ -123,4 +123,10 @@
+ 		} else {
+ 			this._disposables.add(timeoutCancellationToken.onCancellationRequested(() => this._timeout()));
++			if (protocol) {
++				this.registerDisposable(protocol.onSocketClose(() => {
++					// The reconnect loop treats a reset during connect as a transient network error.
++					this.reject(Object.assign(new Error('Socket closed during remote agent handshake'), { code: 'ECONNRESET', syscall: 'connect' }));
++				}));
++			}
+ 		}
+ 	}
+@@ -171,3 +177,3 @@
+ function readOneControlMessage<T>(protocol: PersistentProtocol, timeoutCancellationToken: CancellationToken): Promise<T> {
+-	const result = new PromiseWithTimeout<T>(timeoutCancellationToken);
++	const result = new PromiseWithTimeout<T>(timeoutCancellationToken, protocol);
+ 	result.registerDisposable(protocol.onControlMessage(raw => {
+@@ -211,3 +217,3 @@
+-function raceWithTimeoutCancellation<T>(promise: Promise<T>, timeoutCancellationToken: CancellationToken): Promise<T> {
+-	const result = new PromiseWithTimeout<T>(timeoutCancellationToken);
++function raceWithTimeoutCancellation<T>(promise: Promise<T>, timeoutCancellationToken: CancellationToken, protocol: PersistentProtocol): Promise<T> {
++	const result = new PromiseWithTimeout<T>(timeoutCancellationToken, protocol);
+ 	promise.then(
+@@ -254,13 +260,13 @@
+ 
+-	options.logService.trace(`${logPrefix} 3/6. sending AuthRequest control message.`);
+-	const message = await raceWithTimeoutCancellation(options.signService.createNewMessage(generateUuid()), timeoutCancellationToken);
+-
+-	const authRequest: AuthRequest = {
+-		type: 'auth',
+-		auth: options.connectionToken || '00000000000000000000',
+-		data: message.data
+-	};
+-	protocol.sendControl(VSBuffer.fromString(JSON.stringify(authRequest)));
+-
+ 	try {
++		options.logService.trace(`${logPrefix} 3/6. sending AuthRequest control message.`);
++		const message = await raceWithTimeoutCancellation(options.signService.createNewMessage(generateUuid()), timeoutCancellationToken, protocol);
++
++		const authRequest: AuthRequest = {
++			type: 'auth',
++			auth: options.connectionToken || '00000000000000000000',
++			data: message.data
++		};
++		protocol.sendControl(VSBuffer.fromString(JSON.stringify(authRequest)));
++
+ 		const msg = await readOneControlMessage<HandshakeMessage>(protocol, combineTimeoutCancellation(timeoutCancellationToken, createTimeoutCancellation(10000)));
+@@ -275,3 +281,3 @@
+ 
+-		const isValid = await raceWithTimeoutCancellation(options.signService.validate(message, msg.signedData), timeoutCancellationToken);
++		const isValid = await raceWithTimeoutCancellation(options.signService.validate(message, msg.signedData), timeoutCancellationToken, protocol);
+ 		if (!isValid) {
+@@ -282,3 +288,3 @@
+ 
+-		const signed = await raceWithTimeoutCancellation(options.signService.sign(msg.data), timeoutCancellationToken);
++		const signed = await raceWithTimeoutCancellation(options.signService.sign(msg.data), timeoutCancellationToken, protocol);
+ 		const connTypeRequest: ConnectionTypeRequest = {
+@@ -322,20 +328,15 @@
+ 	const { protocol, ownsProtocol } = await connectToRemoteExtensionHostAgent(options, connectionType, args, timeoutCancellationToken);
+-	const result = new PromiseWithTimeout<{ protocol: PersistentProtocol; firstMessage: T }>(timeoutCancellationToken);
+-	result.registerDisposable(protocol.onControlMessage(raw => {
+-		const msg: T = JSON.parse(raw.toString());
+-		const error = getErrorFromMessage(msg);
+-		if (error) {
+-			options.logService.error(`${logPrefix} received error control message when negotiating connection. Error:`);
+-			options.logService.error(error);
+-			if (ownsProtocol) {
+-				safeDisposeProtocolAndSocket(protocol);
+-			}
+-			result.reject(error);
+-		} else {
+-			options.reconnectionProtocol?.endAcceptReconnection();
+-			options.logService.trace(`${logPrefix} 6/6. handshake finished, connection is up and running after ${logElapsed(startTime)}!`);
+-			result.resolve({ protocol, firstMessage: msg });
++	try {
++		const firstMessage = await readOneControlMessage<T>(protocol, timeoutCancellationToken);
++		options.reconnectionProtocol?.endAcceptReconnection();
++		options.logService.trace(`${logPrefix} 6/6. handshake finished, connection is up and running after ${logElapsed(startTime)}!`);
++		return { protocol, firstMessage };
++	} catch (error) {
++		options.logService.error(`${logPrefix} failed to receive the final handshake message. Error:`);
++		options.logService.error(error);
++		if (ownsProtocol) {
++			safeDisposeProtocolAndSocket(protocol);
+ 		}
+-	}));
+-	return result.promise;
++		throw error;
++	}
+ }
+diff --git a/lib/vscode/src/vs/platform/remote/test/common/remoteAgentConnection.test.ts b/lib/vscode/src/vs/platform/remote/test/common/remoteAgentConnection.test.ts
+--- a/lib/vscode/src/vs/platform/remote/test/common/remoteAgentConnection.test.ts
++++ b/lib/vscode/src/vs/platform/remote/test/common/remoteAgentConnection.test.ts
+@@ -13,3 +13,3 @@
+ import { WebSocketRemoteConnection } from '../../common/remoteAuthorityResolver.js';
+-import { ConnectionType, IConnectionOptions, PersistentConnection, PersistentConnectionEventType } from '../../common/remoteAgentConnection.js';
++import { ConnectionType, connectRemoteAgentExtensionHost, IConnectionOptions, PersistentConnection, PersistentConnectionEventType } from '../../common/remoteAgentConnection.js';
+ import { RemoteSocketFactoryService } from '../../common/remoteSocketFactoryService.js';
+@@ -25,3 +25,8 @@
+ 
+-	write(buffer: VSBuffer): void { }
++	peer?: TestSocket;
++	write(buffer: VSBuffer): void {
++		this.peer?._onData.fire(buffer);
++	}
++
++	public disposed = false;
+ 	end(): void { }
+@@ -29,3 +34,3 @@
+ 	traceSocketEvent(type: SocketDiagnosticsEventType, data?: unknown): void { }
+-	dispose(): void { }
++	dispose(): void { this.disposed = true; }
+ 
+@@ -80,2 +85,64 @@
+ 
++	for (const interrupt of ['auth', 'connectionType']) {
++		test(`retries initial extension host handshake on socket close after ${interrupt}`, async () => {
++			const clock = sinon.useFakeTimers();
++			const disposables = new DisposableStore();
++			try {
++				const sockets: TestSocket[] = [];
++				const factory = new RemoteSocketFactoryService();
++				const connectTo = new WebSocketRemoteConnection('localhost', 0);
++				disposables.add(factory.register(connectTo.type, {
++					supports: () => true,
++					connect: async () => {
++						const client = new TestSocket();
++						const server = new TestSocket();
++						client.peer = server;
++						server.peer = client;
++						sockets.push(client);
++						const peer = disposables.add(new PersistentProtocol({ socket: server, sendKeepAlive: false }));
++						disposables.add(peer.onControlMessage(raw => {
++							const request = JSON.parse(raw.toString());
++							if (request.type === 'connectionType') {
++								assert.strictEqual(request.desiredConnectionType, ConnectionType.ExtensionHost);
++							}
++							if ((client === sockets[0] || client === sockets[2]) && request.type === interrupt) {
++								client.fireClose();
++								return;
++							}
++							const reply = request.type === 'auth' ? { type: 'sign', data: 'challenge', signedData: '' } : { debugPort: 1234 };
++							peer.sendControl(VSBuffer.fromString(JSON.stringify(reply)));
++						}));
++						return client;
++					}
++				}));
++				const pending = connectRemoteAgentExtensionHost({
++					commit: undefined, quality: undefined, ipcLogger: null,
++					addressProvider: { getAddress: async () => ({ connectTo, connectionToken: undefined }) },
++					remoteSocketFactoryService: factory, signService: new TestSignService(), logService: new NullLogService()
++				}, { language: 'en' });
++				await clock.tickAsync(100);
++				assert.strictEqual(sockets.length, 2, 'close must trigger retry without waiting for a timeout');
++				assert.ok(sockets[0].disposed);
++				const connection = disposables.add(await pending);
++				disposables.add(connection.protocol);
++				assert.strictEqual(connection.protocol.getSocket(), sockets[1]);
++				assert.strictEqual(connection.debugPort, 1234);
++
++				// Lose the first reconnect too. The shared protocol must survive for the next attempt.
++				const protocol = connection.protocol;
++				sockets[1].fireClose();
++				await clock.tickAsync(100);
++				assert.strictEqual(sockets.length, 3);
++				assert.strictEqual(connection.isConnected, false);
++				await clock.tickAsync(5000);
++				assert.strictEqual(sockets.length, 4);
++				assert.strictEqual(protocol.getSocket(), sockets[3]);
++				assert.strictEqual(connection.isConnected, true);
++			} finally {
++				disposables.dispose();
++				clock.restore();
++			}
++		});
++	}
++
+ 	test('exposes current liveness before subscribers attach and during reconnection callbacks', async () => {
 diff --git a/lib/vscode/src/vs/workbench/services/themes/browser/workbenchThemeService.ts b/lib/vscode/src/vs/workbench/services/themes/browser/workbenchThemeService.ts
 index 5ad7b04ec8d..f2b707439f3 100644
 --- a/lib/vscode/src/vs/workbench/services/themes/browser/workbenchThemeService.ts
