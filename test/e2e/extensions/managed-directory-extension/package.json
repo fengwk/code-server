@@ -1,0 +1,23 @@
+{
+  "name": "managed-directory-extension",
+  "publisher": "coder",
+  "version": "0.0.1",
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "extensionKind": [
+    "workspace"
+  ],
+  "activationEvents": [
+    "*"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "managedDirectory.replace",
+        "title": "Test: Replace Managed Directory"
+      }
+    ]
+  }
+}

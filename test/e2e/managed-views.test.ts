@@ -975,6 +975,63 @@ test.describe("managed views", () => {
     })
   }
 
+  test("replacing the managed directory starts a new extension host with the new root", async ({
+    codeServer,
+    browser,
+  }) => {
+    const root = await codeServer.workspaceDir
+    const initial = path.join(root, "initial")
+    const next = path.join(root, "next")
+    const workspace = path.join(root, "directory.code-workspace")
+    await fs.mkdir(initial, { recursive: true })
+    await fs.mkdir(next, { recursive: true })
+    await fs.writeFile(workspace, JSON.stringify({ folders: [{ path: initial }] }))
+    await fs.cp(
+      path.join(__dirname, "extensions/managed-directory-extension"),
+      path.join(root, "extensions/coder.managed-directory-extension-0.0.1"),
+      { recursive: true },
+    )
+    const address = await codeServer.address()
+    await register(address, VIEW_A, "1", workspace)
+    const { context, page } = await openView(browser, address, VIEW_A, "1", workspace)
+    const readReports = async (file: string) => {
+      const contents = await fs.readFile(path.join(root, file), "utf8").catch((error) => {
+        if (error.code !== "ENOENT") {
+          throw error
+        }
+        return ""
+      })
+      return contents
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line))
+    }
+    try {
+      await expect
+        .poll(() => readReports("activations.jsonl"), { timeout: 15000 })
+        .toEqual([
+          { pid: expect.any(Number), folders: [initial], storage: expect.any(String), viewId: VIEW_A, epoch: "1" },
+        ])
+      const [original] = await readReports("activations.jsonl")
+      await workbench(page).press("Control+Shift+P")
+      const quickInput = page.frameLocator("iframe").locator(".quick-input-widget")
+      await quickInput.locator("input").fill(">Test: Replace Managed Directory")
+      await quickInput.getByText("Test: Replace Managed Directory", { exact: true }).click()
+      await expect.poll(() => readReports("directory-change.jsonl")).toEqual([{ accepted: true }, { observed: next }])
+      await Promise.all([
+        expect.poll(() => pidAlive(original.pid), { timeout: 5000 }).toBe(false),
+        expect
+          .poll(() => readReports("activations.jsonl"), { timeout: 10000 })
+          .toEqual([original, { ...original, pid: expect.any(Number), folders: [next] }]),
+      ])
+      const [, successor] = await readReports("activations.jsonl")
+      expect(successor.pid).not.toBe(original.pid)
+    } finally {
+      await context.close()
+      expect((await close(address, VIEW_A, "1")).body.state).toBe("CLOSED")
+    }
+  })
+
   test("parent reload reattaches the same running terminal", async ({ codeServer, browser }) => {
     const address = await codeServer.address()
     const root = await codeServer.workspaceDir

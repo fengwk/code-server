@@ -647,6 +647,182 @@ index 39e6da10e42..e495fd9cdc3 100644
  		// Avoid saving state when shutting down as that would override process state to be revived
  		if (this._isShuttingDown) {
  			return;
+diff --git a/lib/vscode/src/vs/workbench/services/extensions/common/remoteExtensionHost.ts b/lib/vscode/src/vs/workbench/services/extensions/common/remoteExtensionHost.ts
+index 1318120..40c4deb 100644
+--- a/lib/vscode/src/vs/workbench/services/extensions/common/remoteExtensionHost.ts
++++ b/lib/vscode/src/vs/workbench/services/extensions/common/remoteExtensionHost.ts
+@@ -3,9 +3,10 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { raceTimeout } from '../../../../base/common/async.js';
+ import { VSBuffer } from '../../../../base/common/buffer.js';
+ import { Emitter, Event } from '../../../../base/common/event.js';
+-import { Disposable } from '../../../../base/common/lifecycle.js';
++import { Disposable, IDisposable } from '../../../../base/common/lifecycle.js';
+ import { Schemas } from '../../../../base/common/network.js';
+ import * as platform from '../../../../base/common/platform.js';
+ import { URI } from '../../../../base/common/uri.js';
+@@ -276,6 +277,26 @@ export class RemoteExtensionHost extends Disposable implements IExtensionHost {
+ 
+ 	async disconnect() {
+ 		if (this._protocol && !this._hasDisconnected) {
++			const protocol = this._protocol;
++			if (this._productService.studioManagedView && !this._hasLostConnection) {
++				this._terminating = true;
++				this._hasDisconnected = true;
++				// A browser socket drain does not wait for the MessagePort relay.
++				// Wait for the extension host to exit and close its socket instead.
++				let listener: IDisposable | undefined;
++				const closed = new Promise<void>(resolve => {
++					listener = Event.once(protocol.onSocketClose)(() => resolve());
++				});
++				try {
++					protocol.send(createMessageOfType(MessageType.Terminate));
++					await protocol.drain();
++					// The host allows up to five seconds for extension deactivation.
++					await raceTimeout(closed, 6000, () => this._logService.warn('Managed extension host did not close after termination'));
++				} finally {
++					listener?.dispose();
++				}
++				return;
++			}
+ 			this._protocol.send(createMessageOfType(MessageType.Terminate));
+ 			this._protocol.sendDisconnect();
+ 			this._hasDisconnected = true;
+diff --git a/lib/vscode/src/vs/workbench/services/lifecycle/browser/lifecycleService.ts b/lib/vscode/src/vs/workbench/services/lifecycle/browser/lifecycleService.ts
+index 9298677..cf933c5 100644
+--- a/lib/vscode/src/vs/workbench/services/lifecycle/browser/lifecycleService.ts
++++ b/lib/vscode/src/vs/workbench/services/lifecycle/browser/lifecycleService.ts
+@@ -13,6 +13,7 @@ import { addDisposableListener, EventType } from '../../../../base/browser/dom.j
+ import { IStorageService, WillSaveStateReason } from '../../../../platform/storage/common/storage.js';
+ import { CancellationToken } from '../../../../base/common/cancellation.js';
+ import { mainWindow } from '../../../../base/browser/window.js';
++import { IProductService } from '../../../../platform/product/common/productService.js';
+ 
+ export class BrowserLifecycleService extends AbstractLifecycleService {
+ 
+@@ -22,10 +23,12 @@ export class BrowserLifecycleService extends AbstractLifecycleService {
+ 	private ignoreBeforeUnload = false;
+ 
+ 	private didUnload = false;
++	private managedReload: Promise<void> | undefined;
+ 
+ 	constructor(
+ 		@ILogService logService: ILogService,
+-		@IStorageService storageService: IStorageService
++		@IStorageService storageService: IStorageService,
++		@IProductService private readonly productService: IProductService
+ 	) {
+ 		super(logService, storageService);
+ 
+@@ -59,6 +62,9 @@ export class BrowserLifecycleService extends AbstractLifecycleService {
+ 	}
+ 
+ 	private onBeforeUnload(event: BeforeUnloadEvent): void {
++		if (this.managedReload && this.didUnload) {
++			return;
++		}
+ 
+ 		// Before unload ignored (once)
+ 		if (this.ignoreBeforeUnload) {
+@@ -89,6 +95,11 @@ export class BrowserLifecycleService extends AbstractLifecycleService {
+ 			this.shutdownReason = reason;
+ 
+ 			// Ensure UI state is persisted
++			if (reason === ShutdownReason.RELOAD && this.productService.studioManagedView) {
++				// Keep the iframe and its MessagePorts alive until deliberate shutdown
++				// finishes. The browser cannot wait for promises during navigation.
++				return this.managedReload ??= this.storageService.flush(WillSaveStateReason.SHUTDOWN).then(() => this.doShutdown(undefined, reason));
++			}
+ 			return this.storageService.flush(WillSaveStateReason.SHUTDOWN);
+ 		}
+ 
+@@ -118,7 +129,7 @@ export class BrowserLifecycleService extends AbstractLifecycleService {
+ 		this.doShutdown();
+ 	}
+ 
+-	private doShutdown(vetoShutdown?: () => void): void {
++	private doShutdown(vetoShutdown?: () => void, managedReload?: ShutdownReason.RELOAD): Promise<void> | void {
+ 		const logService = this.logService;
+ 
+ 		// Optimistically trigger a UI state flush
+@@ -126,7 +137,9 @@ export class BrowserLifecycleService extends AbstractLifecycleService {
+ 		// not guarantee that this is being executed
+ 		// but if a dialog opens, we have a chance
+ 		// to succeed.
+-		this.storageService.flush(WillSaveStateReason.SHUTDOWN);
++		if (!managedReload) {
++			this.storageService.flush(WillSaveStateReason.SHUTDOWN);
++		}
+ 
+ 		let veto = false;
+ 
+@@ -150,7 +163,7 @@ export class BrowserLifecycleService extends AbstractLifecycleService {
+ 
+ 		// Before Shutdown
+ 		this._onBeforeShutdown.fire({
+-			reason: ShutdownReason.QUIT,
++			reason: managedReload ?? ShutdownReason.QUIT,
+ 			veto(value, id) {
+ 				handleVeto(value, id);
+ 			},
+@@ -165,10 +178,10 @@ export class BrowserLifecycleService extends AbstractLifecycleService {
+ 		}
+ 
+ 		// No veto, continue to shutdown
+-		return this.onUnload();
++		return this.onUnload(managedReload);
+ 	}
+ 
+-	private onUnload(): void {
++	private onUnload(managedReload?: ShutdownReason.RELOAD): Promise<void> | void {
+ 		if (this.didUnload) {
+ 			return; // only once
+ 		}
+@@ -181,11 +194,21 @@ export class BrowserLifecycleService extends AbstractLifecycleService {
+ 
+ 		// First indicate will-shutdown
+ 		const logService = this.logService;
++		const joiners: Promise<void>[] = [];
++		const lastJoiners: (() => Promise<void>)[] = [];
+ 		this._onWillShutdown.fire({
+-			reason: ShutdownReason.QUIT,
++			reason: managedReload ?? ShutdownReason.QUIT,
+ 			joiners: () => [], 				// Unsupported in web
+ 			token: CancellationToken.None, 	// Unsupported in web
+ 			join(promise, joiner) {
++				if (managedReload) {
++					if (typeof promise === 'function') {
++						lastJoiners.push(promise);
++					} else {
++						joiners.push(promise);
++					}
++					return;
++				}
+ 				if (typeof promise === 'function') {
+ 					promise();
+ 				}
+@@ -195,6 +218,19 @@ export class BrowserLifecycleService extends AbstractLifecycleService {
+ 		});
+ 
+ 		// Finally end with did-shutdown
++		if (managedReload) {
++			return (async () => {
++				for (const stage of [joiners, lastJoiners]) {
++					const results = await Promise.allSettled(stage.map(join => typeof join === 'function' ? Promise.resolve().then(join) : join));
++					for (const result of results) {
++						if (result.status === 'rejected') {
++							logService.error('[lifecycle] Managed reload joiner failed', result.reason);
++						}
++					}
++				}
++				this._onDidShutdown.fire();
++			})();
++		}
+ 		this._onDidShutdown.fire();
+ 	}
+ 
 diff --git a/lib/vscode/src/vs/workbench/services/themes/browser/workbenchThemeService.ts b/lib/vscode/src/vs/workbench/services/themes/browser/workbenchThemeService.ts
 index 5ad7b04ec8d..f2b707439f3 100644
 --- a/lib/vscode/src/vs/workbench/services/themes/browser/workbenchThemeService.ts
