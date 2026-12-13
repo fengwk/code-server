@@ -1,5 +1,24 @@
-Refresh stale configuration-backed workspace snapshots and exclude built-in Copilot from the source build
+Build the managed runtime without concurrent NLS writes or built-in Copilot and refresh stale workspace snapshots
 
+Index: code-server/lib/vscode/build/gulpfile.vscode.ts
+===================================================================
+--- code-server.orig/lib/vscode/build/gulpfile.vscode.ts
++++ code-server/lib/vscode/build/gulpfile.vscode.ts
+@@ -82,9 +82,7 @@ task.task(task.define('core-ci-pr', coreCIOutBuildTask));
+ task.task(task.define('core-ci', task.series(
+-	coreCIOutBuildTask,
+-	// Then bundle for shipping (bundles also write NLS files to out-build)
+-	task.parallel(
+-		task.define('esbuild-vscode-min', () => runEsbuildBundle('out-vscode-min', true, true, 'desktop', `${sourceMappingURLBase}/core`)),
+-		task.define('esbuild-vscode-reh-min', () => runEsbuildBundle('out-vscode-reh-min', true, true, 'server', `${sourceMappingURLBase}/core`)),
+-		task.define('esbuild-vscode-reh-web-min', () => runEsbuildBundle('out-vscode-reh-web-min', true, true, 'server-web', `${sourceMappingURLBase}/core`)),
+-	)
++	coreCIOutBuildTask,
++	// All three bundles write NLS to out-build. Run them in order so tests use the shipped server-web messages.
++	task.define('esbuild-vscode-min', () => runEsbuildBundle('out-vscode-min', true, true, 'desktop', `${sourceMappingURLBase}/core`)),
++	task.define('esbuild-vscode-reh-min', () => runEsbuildBundle('out-vscode-reh-min', true, true, 'server', `${sourceMappingURLBase}/core`)),
++	task.define('esbuild-vscode-reh-web-min', () => runEsbuildBundle('out-vscode-reh-web-min', true, true, 'server-web', `${sourceMappingURLBase}/core`)),
+ )));
 Index: code-server/lib/vscode/build/gulpfile.reh.ts
 ===================================================================
 --- code-server.orig/lib/vscode/build/gulpfile.reh.ts

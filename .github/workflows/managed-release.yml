@@ -118,6 +118,8 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           ci/build/build-vscode.sh compile
+          # The test runner and the shipped workbench must use the same NLS index.
+          cmp lib/vscode/{out-build,out-vscode-reh-web-min}/nls.messages.json
           # REH web packaging consumes the bundle, out-build/date, and the
           # non-native extension output. The node suite also needs out-build.
           tar -cf "$RUNNER_TEMP/vscode-compiled.tar" -C lib/vscode \

@@ -322,6 +322,7 @@ describe("managed release", () => {
     }
     const build = step(compile, "Compile VS Code once")
     assert.match(build.run!, /^ci\/build\/build-vscode\.sh compile$/m)
+    assert.match(build.run!, /^cmp lib\/vscode\/\{out-build,out-vscode-reh-web-min\}\/nls\.messages\.json$/m)
     assert.match(
       build.run!,
       /tar -cf .*vscode-compiled\.tar.*\n\s+out-build out-vscode-reh-web-min \.build\/extensions/,

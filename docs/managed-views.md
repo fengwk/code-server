@@ -212,8 +212,11 @@ hidden document becomes visible.
 
 The [Managed release workflow](../.github/workflows/managed-release.yml) builds
 on a push to `kk-studio` or a dispatch with `publish=false`. It compiles VS Code
-once on Linux ARM64 and runs the workspace snapshot browser suite there. The five
-native runners install their dependencies in parallel, then use that compiled
+once on Linux ARM64 and runs the workspace snapshot browser suite there. The
+three bundles write translations to the same test directory, so they run in
+sequence with the server-web bundle last. The workflow compares the test messages
+with the server-web messages before uploading the shared output. The five native
+runners install their dependencies in parallel, then use that compiled
 output after the compile job passes. Every platform runs the managed-view node
 suite, checks that the bundled Node reports the exact VS Code runtime version and
 platform architecture, and verifies native module loading and Copilot exclusion.
