@@ -980,26 +980,34 @@ test.describe("managed views", () => {
       }, initialUrl)
       const workbench = page.frameLocator("iframe")
       const openFolder = workbench.getByRole("button", { name: "Open Folder", exact: true })
-      await expect(openFolder).toBeVisible()
-      await expect.poll(() => fixture.browserWebSocketUrls.length).toBeGreaterThan(0)
-      await assertManagedViewAssets(page, fixture)
-      assertFixtureBridgeOnly(fixture)
-      const readReadyMessages = () =>
-        page.evaluate(
-          () => (window as unknown as { __managedViewReadyMessages?: unknown[] }).__managedViewReadyMessages ?? [],
-        )
       const readyMessage = (bindingEpoch: string, documentUrl: string) => ({
         message: { type: "kk-studio.ide.workbench-ready", viewId: VIEW_A, bindingEpoch },
         sourceMatches: true,
         eventOrigin: new URL(documentUrl).origin,
         parentOrigin: fixture.originUrl(),
       })
-      await expect.poll(readReadyMessages).toEqual([readyMessage("1", initialUrl)])
+      const expectReady = async (expected: ReturnType<typeof readyMessage>[]) => {
+        // The iframe starts navigating before the workbench bundle loads. Wait for the
+        // parent's next ready event, not a button that may still belong to the old epoch.
+        await page.waitForFunction((count) => {
+          const parent = window as unknown as { __managedViewReadyMessages: unknown[] }
+          return parent.__managedViewReadyMessages.length >= count
+        }, expected.length)
+        await expect(openFolder).toBeVisible()
+        const messages = await page.evaluate(
+          () => (window as unknown as { __managedViewReadyMessages: unknown[] }).__managedViewReadyMessages,
+        )
+        expect(messages).toEqual(expected)
+      }
+      const initialReady = readyMessage("1", initialUrl)
+      await expectReady([initialReady])
+      await expect.poll(() => fixture.browserWebSocketUrls.length).toBeGreaterThan(0)
+      await assertManagedViewAssets(page, fixture)
+      assertFixtureBridgeOnly(fixture)
       if (rebind) {
         await register(address, VIEW_A, epoch, workspace)
         await setViewFrame(page, viewUrl)
-        await expect(openFolder).toBeVisible()
-        await expect.poll(readReadyMessages).toEqual([readyMessage("1", initialUrl), readyMessage(epoch, viewUrl)])
+        await expectReady([initialReady, readyMessage(epoch, viewUrl)])
       }
       const startupStyle = workbench.locator("#kk-studio-managed-startup")
       await expect(startupStyle).toHaveCount(1)
