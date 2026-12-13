@@ -50,6 +50,9 @@ importers:
       ts-jest:
         specifier: ^27.0.7
         version: 27.1.5(@babel/core@7.29.13(supports-color@8.1.1))(@types/jest@27.5.2)(babel-jest@27.5.1(@babel/core@7.29.13(supports-color@8.1.1))(supports-color@8.1.1))(jest@27.5.1(supports-color@8.1.1))(typescript@4.9.5)
+      ws:
+        specifier: ^8.14.2
+        version: 8.23.2
       wtfnode:
         specifier: ^0.9.1
         version: 0.9.4
@@ -1522,6 +1525,18 @@ packages:
     peerDependencies:
       bufferutil: ^4.0.1
       utf-8-validate: ^5.0.2
+    peerDependenciesMeta:
+      bufferutil:
+        optional: true
+      utf-8-validate:
+        optional: true
+
+  ws@8.23.2:
+    resolution: {integrity: sha512-k8Zc7HsqpROHbKpQHKLrwhmxCjtQjinQaM0+9KTmMvwl+kKvLKS3DZWvJYcBVcc1bRX0lo9T0zgVwmmclQ9V7g==}
+    engines: {node: '>=10.0.0'}
+    peerDependencies:
+      bufferutil: ^4.0.1
+      utf-8-validate: '>=5.0.2'
     peerDependenciesMeta:
       bufferutil:
         optional: true
@@ -3334,6 +3349,8 @@ snapshots:
       typedarray-to-buffer: 3.1.5
 
   ws@7.5.14: {}
+
+  ws@8.23.2: {}
 
   wtfnode@0.9.4: {}
 
