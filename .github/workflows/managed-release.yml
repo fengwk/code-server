@@ -12,8 +12,8 @@ on:
       - kk-studio
 
 env:
-  VERSION: 4.149.0-kk.3
-  UPSTREAM_TAG: v4.149.0
+  VERSION: 4.150.0-kk.1
+  UPSTREAM_TAG: v4.150.0
 
 permissions:
   contents: read

@@ -51,15 +51,16 @@ diff --git a/lib/vscode/src/vs/workbench/contrib/files/browser/views/explorerVie
 index cf95db6..f7d7abb 100644
 --- a/lib/vscode/src/vs/workbench/contrib/files/browser/views/explorerView.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/files/browser/views/explorerView.ts
-@@ -58,6 +58,7 @@ import { IHoverService } from '../../../../../platform/hover/browser/hover.js';
- import { IAccessibilityService } from '../../../../../platform/accessibility/common/accessibility.js';
- import { IEnvironmentService } from '../../../../../platform/environment/common/environment.js';
- import { IAgentsModeService } from '../../../../services/agentsMode/common/agentsMode.js';
-+import { CommandsRegistry } from '../../../../../platform/commands/common/commands.js';
- 
- 
- function hasExpandedRootChild(tree: WorkbenchCompressibleAsyncDataTree<ExplorerItem | ExplorerItem[], ExplorerItem, FuzzyScore>, treeInput: ExplorerItem[]): boolean {
-@@ -1149,6 +1150,8 @@ registerAction2(class extends Action2 {
+@@ -49,7 +49,7 @@ import { IUriIdentityService } from '../../../../../platform/uriIdentity/common/uriIdentity.js';
+ import { EditorResourceAccessor, SideBySideEditor } from '../../../../common/editor.js';
+ import { IExplorerService, IExplorerView } from '../files.js';
+ import { Codicon } from '../../../../../base/common/codicons.js';
+-import { ICommandService } from '../../../../../platform/commands/common/commands.js';
++import { CommandsRegistry, ICommandService } from '../../../../../platform/commands/common/commands.js';
+ import { IEditorResolverService } from '../../../../services/editor/common/editorResolverService.js';
+ import { EditorOpenSource } from '../../../../../platform/editor/common/editor.js';
+ import { ResourceMap } from '../../../../../base/common/map.js';
+@@ -1143,6 +1143,8 @@ registerAction2(class extends Action2 {
  	}
  });
  

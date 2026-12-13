@@ -39,13 +39,15 @@ service worker.
 The workbench runs inside Studio, not as a top-level page. For each VS Code
 socket, it transfers one `MessagePort` to the configured Studio origin with
 `kk-studio.ide.connect`, the view identity, reconnection token and reconnect flag.
-Studio attaches the upstream managed upgrade with `skipWebSocketFrames=true` and
-only then sends `open`. The port carries unframed bytes as transferable
+The Daemon upgrades the loopback connection with `skipWebSocketFrames=true`.
+Studio sends `open` only after the upgrade succeeds. The port carries unframed bytes as transferable
 `ArrayBuffer`s (1–64 KiB per message), with one `data` outstanding per direction
 until the consumer acknowledges it with `ack`. `close` ends the stream and
 `error` rejects an initial attach. Opening and queued bytes are bounded; bytes
 are not retransmitted by the bridge. The iframe does not open a second WebSocket
-or receive the Studio connection credential.
+or receive the Studio connection credential. A socket close during the initial
+remote-agent handshake rejects the pending step so VS Code can use its existing
+initial-connection retries.
 
 ## Workbench actions in Studio
 
@@ -57,6 +59,8 @@ Open Folder uses the VS Code picker and sends the remote URI path to Studio as-i
 
 The managed Workbench sends `kk-studio.ide.workbench-ready` once, after its
 first layout and editor-group readiness. It does not wait for extensions.
+Startup and editor restoration only focus the managed workbench when its
+own document has focus, so a background pane leaves the active pane alone.
 
 Studio may stage `lib/vscode/extensions/theme-defaults/themes/kk-studio-dark.json`
 and its `KK Studio Dark` contribution in the installed default-theme extension.
@@ -145,8 +149,8 @@ messages.
   Renderer-only edits and custom-editor state are not guaranteed to survive a
   discard.
 - Management is local-only; there is no remote management transport.
-- The managed view path is fixed at `/__kk/ide/view`; a higher-level proxy is
-  responsible for the external `/environment-ide/...` URL.
+- The managed view path is fixed at `/__kk/ide/view`; Studio's IDE gateway
+  serves the external `/ide/<environmentId>/<viewId>/` URL.
 - Closing a view never deletes user files.
 
 ## Build and verification
@@ -168,7 +172,7 @@ nvm use
   CI=1 pnpm install --frozen-lockfile
 )
 CI=1 SKIP_SUBMODULE_DEPS=1 pnpm install --frozen-lockfile
-export VERSION=4.149.0-kk.3
+export VERSION=4.150.0-kk.1
 pnpm run build
 pnpm run build:vscode
 KEEP_MODULES=1 pnpm run release
@@ -217,7 +221,7 @@ Linux AMD64 also runs the managed workspace, managed view, and storage smoke tes
 against its packaged build; a smoke failure uploads Playwright results for that
 run attempt.
 
-To release `v4.149.0-kk.3`, first confirm the commit at the tip of `kk-studio`
+To release `v4.150.0-kk.1`, first confirm the commit at the tip of `kk-studio`
 has a successful build with all five platform artifacts. Dispatch the same
 workflow on `kk-studio` with `publish=true`. This does not rebuild or wait for an
 in-progress build: it promotes the newest successful build of that exact commit
@@ -227,11 +231,11 @@ A tag push does not trigger the workflow.
 Expected assets per target:
 
 ```text
-code-server-4.149.0-kk.3-linux-amd64.tar.gz
-code-server-4.149.0-kk.3-linux-arm64.tar.gz
-code-server-4.149.0-kk.3-windows-amd64.tar.gz
-code-server-4.149.0-kk.3-macos-amd64.tar.gz
-code-server-4.149.0-kk.3-macos-arm64.tar.gz
+code-server-4.150.0-kk.1-linux-amd64.tar.gz
+code-server-4.150.0-kk.1-linux-arm64.tar.gz
+code-server-4.150.0-kk.1-windows-amd64.tar.gz
+code-server-4.150.0-kk.1-macos-amd64.tar.gz
+code-server-4.150.0-kk.1-macos-arm64.tar.gz
 ```
 
 Each archive has a `.sha256` file and a `-source.json` file. Before publishing,

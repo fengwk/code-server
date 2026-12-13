@@ -1,8 +1,31 @@
+import * as cp from "child_process"
 import { EventEmitter } from "events"
-import { parse, setDefaults } from "../../../src/node/cli"
+import { DefaultedArgs, parse, setDefaults } from "../../../src/node/cli"
 import { ChildProcess, ParentProcess, isChild } from "../../../src/node/wrapper"
 
 describe("wrapper", () => {
+  describe("ParentProcess", () => {
+    it("should exit with 128 + signal when the child is killed by a signal", async () => {
+      const parent = new ParentProcess("1")
+      // A child that completes the handshake and then gets killed like the OOM
+      // killer would.
+      const script = `
+        process.on("message", () => process.kill(process.pid, "SIGKILL"))
+        process.send({ type: "handshake" })
+      `
+      jest
+        .spyOn(parent as any, "spawn")
+        .mockImplementation(() =>
+          cp.spawn(process.execPath, ["-e", script], { stdio: ["pipe", "pipe", "pipe", "ipc"] }),
+        )
+      const exited = new Promise((resolve) => {
+        jest.spyOn(parent, "exit").mockImplementation(resolve as any)
+      })
+      await parent.start({} as DefaultedArgs)
+      expect(await exited).toBe(137)
+    })
+  })
+
   describe("isChild", () => {
     afterEach(() => {
       jest.useRealTimers()
@@ -52,8 +75,9 @@ describe("wrapper", () => {
     await new Promise((resolve) => setImmediate(resolve))
     expect(children[0].kill).toHaveBeenCalledTimes(1)
     expect(children).toHaveLength(1)
-    children[0].exitCode = 0
-    children[0].emit("exit", 0, null)
+    // The old child was deliberately stopped. Its signal must not exit the parent.
+    children[0].signalCode = "SIGTERM"
+    children[0].emit("exit", null, "SIGTERM")
     await new Promise((resolve) => setImmediate(resolve))
     expect(children).toHaveLength(2)
 

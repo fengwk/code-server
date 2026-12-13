@@ -16,7 +16,7 @@ Index: code-server/lib/vscode/build/gulpfile.reh.ts
  import { runEsbuildBundle, getBootstrapEntryPointsForTarget } from './lib/esbuild.ts';
  import { fetchUrls } from './lib/fetch.ts';
  import { downloadFeedPackage } from './lib/azureFeed.ts';
--import { ensureCopilotPlatformPackage, getCopilotExcludeFilter, getCopilotRuntimePrebuildFiles, getCopilotTgrepExcludeFilter, getRipgrepExcludeFilter, prepareBuiltInCopilotRipgrepShim } from './lib/copilot.ts';
+-import { ensureCopilotPlatformPackage, getCopilotExcludeFilter, getCopilotRuntimePrebuildFiles, getCopilotTgrepExcludeFilter, getRipgrepExcludeFilter } from './lib/copilot.ts';
 +import { getRipgrepExcludeFilter } from './lib/copilot.ts';
  import { readAgentSdkResults } from './agent-sdk/common.ts';
  import { getServerNodeVersion } from './lib/node.ts';
@@ -44,34 +44,7 @@ Index: code-server/lib/vscode/build/gulpfile.reh.ts
  			.pipe(filter(getRipgrepExcludeFilter(platform, arch)))
  			.pipe(jsFilter)
  			.pipe(util.stripSourceMappingURL())
-@@ -521,16 +517,6 @@ function patchWin32DependenciesTask(destinationFolderName: string) {
- 	};
- }
- 
--function prepareCopilotRipgrepShimTaskREH(platform: string, arch: string, destinationFolderName: string) {
--	return async () => {
--		const outputDir = path.join(BUILD_ROOT, destinationFolderName);
--		const nodeModulesDir = path.join(outputDir, 'node_modules');
--
--		const builtInCopilotExtensionDir = path.join(outputDir, 'extensions', 'copilot');
--		prepareBuiltInCopilotRipgrepShim(platform, arch, builtInCopilotExtensionDir, nodeModulesDir);
--	};
--}
--
- ['reh', 'reh-web'].forEach(type => {
- 	const target = type === 'reh' ? 'server' : 'server-web';
- 	const esbuildBundleTask = task.define(`esbuild-vscode-${type}`, () => runEsbuildBundle(`out-vscode-${type}`, false, true, target));
-@@ -549,8 +535,7 @@ function prepareCopilotRipgrepShimTaskREH(platform: string, arch: string, destin
- 				compileNativeExtensionsBuildTask,
- 				task.task(`node-${platform}-${arch}`) as task.Task,
- 				util.rimraf(path.join(BUILD_ROOT, destinationFolderName)),
--				packageTask(type, platform, arch, sourceFolderName, destinationFolderName),
--				prepareCopilotRipgrepShimTaskREH(platform, arch, destinationFolderName)
-+				packageTask(type, platform, arch, sourceFolderName, destinationFolderName)
- 			];
- 
- 			if (platform === 'win32') {
-@@ -565,7 +550,6 @@ function prepareCopilotRipgrepShimTaskREH(platform: string, arch: string, destin
+@@ -556,7 +552,6 @@ function patchWin32DependenciesTask(destinationFolderName: string) {
  				compileApiProposalNamesTask,
  				cleanExtensionsBuildTask,
  				compileNonNativeExtensionsBuildTask,
@@ -83,12 +56,12 @@ Index: code-server/lib/vscode/src/vs/workbench/services/configuration/test/brows
 ===================================================================
 --- code-server.orig/lib/vscode/src/vs/workbench/services/configuration/test/browser/configurationService.test.ts
 +++ code-server/lib/vscode/src/vs/workbench/services/configuration/test/browser/configurationService.test.ts
-@@ -14,7 +14,7 @@ import { getGlobalConfigurationValue } from '../../../../../platform/agentHost/c
+@@ -15,7 +15,7 @@ import { automationBackgroundConfigurationProperties, CHAT_AUTOMATIONS_RUN_IN_BACKGROUND_SETTING } from '../../../../../platform/agentHost/common/automationConfig.js';
  import { ConfigurationDefaultOverridesContribution, WorkspaceService } from '../../browser/configurationService.js';
  import { ConfigurationEditingErrorCode } from '../../common/configurationEditing.js';
  import { IFileService } from '../../../../../platform/files/common/files.js';
--import { IWorkspaceContextService, WorkbenchState, IWorkspaceFoldersChangeEvent, ISingleFolderWorkspaceIdentifier, IWorkspaceIdentifier, WorkbenchMode } from '../../../../../platform/workspace/common/workspace.js';
-+import { IWorkspaceContextService, WorkbenchState, IWorkspaceFoldersChangeEvent, ISingleFolderWorkspaceIdentifier, IWorkspaceIdentifier, WorkbenchMode, Workspace, toWorkspaceFolder } from '../../../../../platform/workspace/common/workspace.js';
+-import { IWorkspaceContextService, WorkbenchState, IWorkspaceFoldersChangeEvent, ISingleFolderWorkspaceIdentifier, IWorkspaceIdentifier, IAnyWorkspaceIdentifier, WorkbenchMode } from '../../../../../platform/workspace/common/workspace.js';
++import { IWorkspaceContextService, WorkbenchState, IWorkspaceFoldersChangeEvent, ISingleFolderWorkspaceIdentifier, IWorkspaceIdentifier, IAnyWorkspaceIdentifier, WorkbenchMode, Workspace, toWorkspaceFolder } from '../../../../../platform/workspace/common/workspace.js';
  import { ConfigurationTarget, IConfigurationService, IConfigurationChangeEvent } from '../../../../../platform/configuration/common/configuration.js';
  import { workbenchInstantiationService, RemoteFileSystemProvider, TestEnvironmentService, TestTextFileService } from '../../../../test/browser/workbenchTestServices.js';
  import { TestInstantiationService } from '../../../../../platform/instantiation/test/common/instantiationServiceMock.js';
