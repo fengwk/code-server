@@ -57,6 +57,10 @@ Code v1.141.0
 
 ## Unreleased
 
+### Fixed
+
+- A malformed session cookie that looks like a password hash no longer makes every request fail with a 500. It is now treated as an invalid cookie.
+
 ## [4.150.0](https://github.com/coder/code-server/releases/tag/v4.150.0) - 2026-12-10
 
 Code v1.150.0

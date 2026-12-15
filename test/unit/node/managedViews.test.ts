@@ -21,8 +21,8 @@ import {
 import { validStudioDocumentHeaders } from "../../../src/node/routes/managedViews"
 
 it("accepts only an exact web origin and a versioned same-origin core path", () => {
-  expect(validStudioDocumentHeaders("http://192.168.1.25:6123", "/ide-static/4.150.0-kk.1")).toBe(true)
-  expect(validStudioDocumentHeaders("https://studio.example.test", "/ide-static/4.150.0-kk.1")).toBe(true)
+  expect(validStudioDocumentHeaders("http://192.168.1.25:6123", "/ide-static/4.150.0-kk.2")).toBe(true)
+  expect(validStudioDocumentHeaders("https://studio.example.test", "/ide-static/4.150.0-kk.2")).toBe(true)
   for (const origin of [undefined, "null", "ftp://host", "https://host/", "https://host/path", "https://user@host"]) {
     expect(validStudioDocumentHeaders(origin, "/ide-static/v1")).toBe(false)
   }

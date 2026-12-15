@@ -50,13 +50,21 @@ describe("managed release", () => {
 
   // Dispatch packaging and publishing must agree on the candidate version,
   // and the source metadata keeps the upstream code-server tag separate.
-  it("targets the 4.150.0-kk.1 candidate without replacing the previous tag", () => {
-    assert.deepEqual(config.env, { VERSION: "4.150.0-kk.1", UPSTREAM_TAG: "v4.150.0" })
-    assert.equal(workflow.match(/4\.150\.0-kk\.1/g)?.length, 1)
+  it("targets the 4.150.0-kk.2 candidate without replacing the previous tag", () => {
+    assert.deepEqual(config.env, { VERSION: "4.150.0-kk.2", UPSTREAM_TAG: "v4.150.0" })
+    assert.equal(workflow.match(/4\.150\.0-kk\.2/g)?.length, 1)
     assert.equal(workflow.match(/v4\.150\.0/g)?.length, 1)
-    assert.doesNotMatch(workflow, /4\.(?:146|149)\.|kk\.[23]\b/)
+    assert.doesNotMatch(workflow, /4\.(?:146|149)\.|kk\.[13]\b/)
     assert.ok(workflow.includes('--arg upstreamTag "$UPSTREAM_TAG"'))
     assert.ok(workflow.includes('tag="v$VERSION"'))
+  })
+
+  // StudioSocket open timeouts or attach rejections must surface as retryable
+  // TemporarilyNotAvailable errors so VS Code retries within its grace window.
+  it("maps StudioSocket open errors to retryable TemporarilyNotAvailable errors", () => {
+    const patch = fs.readFileSync(path.join(root, "patches/slim-managed-bridge.diff"), "utf8")
+    assert.ok(patch.includes("RemoteAuthorityResolverErrorCode.TemporarilyNotAvailable"))
+    assert.ok(patch.includes("new RemoteAuthorityResolverError(cause.message, RemoteAuthorityResolverErrorCode.TemporarilyNotAvailable, cause)"))
   })
 
   // A managed-view patch that misses a VS Code file leaves the built server

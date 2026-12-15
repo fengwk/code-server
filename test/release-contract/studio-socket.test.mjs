@@ -118,3 +118,27 @@ test("pending peer close rejects attach without echoing", { timeout: 2000 }, asy
   assert.deepEqual(messages, [])
   assert.deepEqual(received, ["error", { clean: true }])
 })
+
+test("pending peer error rejects attach immediately without echoing", { timeout: 2000 }, async (t) => {
+  const { port1, port2 } = new MessageChannel()
+  const errors = []
+  const closes = []
+  const socket = new StudioSocket(port1, {
+    open: () => assert.fail("should not open"),
+    data: () => assert.fail("should not receive data"),
+    close: (clean) => closes.push(clean),
+    error: (err) => errors.push(err.message),
+  })
+  t.after(() => {
+    socket.close()
+    port2.close()
+  })
+  const messages = []
+  port2.on("message", (message) => messages.push(message))
+  const closed = once(port2, "close")
+  port2.postMessage({ type: "error" })
+  await closed
+  assert.deepEqual(messages, [])
+  assert.deepEqual(errors, ["Studio could not attach the IDE socket"])
+  assert.deepEqual(closes, [false])
+})
