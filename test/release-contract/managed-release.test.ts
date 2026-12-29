@@ -50,11 +50,11 @@ describe("managed release", () => {
 
   // Dispatch packaging and publishing must agree on the candidate version,
   // and the source metadata keeps the upstream code-server tag separate.
-  it("targets the 4.150.0-kk.2 candidate without replacing the previous tag", () => {
-    assert.deepEqual(config.env, { VERSION: "4.150.0-kk.2", UPSTREAM_TAG: "v4.150.0" })
-    assert.equal(workflow.match(/4\.150\.0-kk\.2/g)?.length, 1)
-    assert.equal(workflow.match(/v4\.150\.0/g)?.length, 1)
-    assert.doesNotMatch(workflow, /4\.(?:146|149)\.|kk\.[13]\b/)
+  it("targets the 4.151.0-kk.1 candidate without replacing the previous tag", () => {
+    assert.deepEqual(config.env, { VERSION: "4.151.0-kk.1", UPSTREAM_TAG: "v4.151.0" })
+    assert.equal(workflow.match(/4\.151\.0-kk\.1/g)?.length, 1)
+    assert.equal(workflow.match(/v4\.151\.0/g)?.length, 1)
+    assert.doesNotMatch(workflow, /4\.(?:146|149|150)\.|kk\.[23]\b/)
     assert.ok(workflow.includes('--arg upstreamTag "$UPSTREAM_TAG"'))
     assert.ok(workflow.includes('tag="v$VERSION"'))
   })
@@ -265,7 +265,7 @@ describe("managed release", () => {
   })
 
   // The real-child regression runs on every native build; Linux AMD64 also
-  // exercises the managed and storage browser suites against its release.
+  // exercises the managed, storage, and webview browser suites against its release.
   it("gates native builds on managed-view node tests and Linux AMD64 on browser smoke tests", () => {
     const smoke = step(packaging, "Smoke two workspaces in one server")
     const results = packaging.steps.find(({ with: inputs }) => inputs?.path === "test/test-results")!
@@ -289,6 +289,7 @@ describe("managed release", () => {
       "e2e/managed-workspaces.test.ts",
       "e2e/managed-views.test.ts",
       "e2e/storage.test.ts",
+      "e2e/webview.test.ts",
     ])
   })
 

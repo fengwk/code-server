@@ -172,13 +172,13 @@ nvm use
   CI=1 pnpm install --frozen-lockfile
 )
 CI=1 SKIP_SUBMODULE_DEPS=1 pnpm install --frozen-lockfile
-export VERSION=4.150.0-kk.2
+export VERSION=4.151.0-kk.1
 pnpm run build
 pnpm run build:vscode
 KEEP_MODULES=1 pnpm run release
 ./test/node_modules/.bin/playwright install chromium
 CODE_SERVER_TEST_ENTRY="$PWD/release" pnpm run test:e2e \
-  --project Chromium --retries 0 e2e/managed-workspaces.test.ts e2e/managed-views.test.ts e2e/storage.test.ts
+  --project Chromium --retries 0 e2e/managed-workspaces.test.ts e2e/managed-views.test.ts e2e/storage.test.ts e2e/webview.test.ts
 node --experimental-strip-types --test test/release-contract/managed-release.test.ts
 node --test test/release-contract/managed-release-api.test.mjs
 node --experimental-transform-types --test test/release-contract/studio-socket.test.mjs test/release-contract/managed-startup-theme.test.mjs
@@ -220,11 +220,11 @@ runners install their dependencies in parallel, then use that compiled
 output after the compile job passes. Every platform runs the managed-view node
 suite, checks that the bundled Node reports the exact VS Code runtime version and
 platform architecture, and verifies native module loading and Copilot exclusion.
-Linux AMD64 also runs the managed workspace, managed view, and storage smoke tests
+Linux AMD64 also runs the managed workspace, managed view, storage, and webview smoke tests
 against its packaged build; a smoke failure uploads Playwright results for that
 run attempt.
 
-To release `v4.150.0-kk.2`, first confirm the commit at the tip of `kk-studio`
+To release `v4.151.0-kk.1`, first confirm the commit at the tip of `kk-studio`
 has a successful build with all five platform artifacts. Dispatch the same
 workflow on `kk-studio` with `publish=true`. This does not rebuild or wait for an
 in-progress build: it promotes the newest successful build of that exact commit
@@ -234,11 +234,11 @@ A tag push does not trigger the workflow.
 Expected assets per target:
 
 ```text
-code-server-4.150.0-kk.2-linux-amd64.tar.gz
-code-server-4.150.0-kk.2-linux-arm64.tar.gz
-code-server-4.150.0-kk.2-windows-amd64.tar.gz
-code-server-4.150.0-kk.2-macos-amd64.tar.gz
-code-server-4.150.0-kk.2-macos-arm64.tar.gz
+code-server-4.151.0-kk.1-linux-amd64.tar.gz
+code-server-4.151.0-kk.1-linux-arm64.tar.gz
+code-server-4.151.0-kk.1-windows-amd64.tar.gz
+code-server-4.151.0-kk.1-macos-amd64.tar.gz
+code-server-4.151.0-kk.1-macos-arm64.tar.gz
 ```
 
 Each archive has a `.sha256` file and a `-source.json` file. Before publishing,

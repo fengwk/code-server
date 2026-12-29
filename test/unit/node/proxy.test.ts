@@ -328,6 +328,30 @@ describe("proxy", () => {
     expect(text).toBe("app being served behind a prefixed path")
   })
 
+  it("should proxy a domain when the host has a port", async () => {
+    e.get("/wsup", (req, res) => {
+      res.json("asher is the best")
+    })
+    codeServer = await integration.setup(["--auth=none", "--proxy-domain=example.com"], "")
+    const tests: Record<string, string>[] = [
+      { host: `${proxyTarget.port()}.example.com` },
+      { host: `${proxyTarget.port()}.example.com:8443` },
+      {
+        host: "localhost",
+        "x-forwarded-host": `${proxyTarget.port()}.example.com:443`,
+      },
+      {
+        host: `${proxyTarget.port()}.example.com`,
+        "x-forwarded-port": "1234",
+      },
+    ]
+    for (const headers of tests) {
+      const resp = await codeServer.fetch("/wsup", { headers })
+      expect(resp.status).toBe(200)
+      expect(await resp.json()).toBe("asher is the best")
+    }
+  })
+
   it("should not allow OPTIONS without authentication by default", async () => {
     process.env.PASSWORD = "test"
     codeServer = await integration.setup(["--auth=password"])
@@ -395,11 +419,11 @@ describe("proxy", () => {
       // Web socket request.
       const ws = await codeServer.wsWait(proxyPath + "/cookies", { headers })
       const got = await new Promise((resolve) => {
+        ws.once("message", (data, isBinary) => resolve({ text: data.toString(), isBinary }))
         ws.send("init")
-        ws.on("message", (msg) => resolve(msg))
       })
       ws.terminate()
-      expect(got).toBe(expected)
+      expect(got).toEqual({ text: expected, isBinary: false })
     }
   })
 

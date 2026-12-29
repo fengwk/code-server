@@ -20,6 +20,18 @@ Code v99.99.999
 
 -->
 
+## [4.151.0-kk.1]
+
+Code v1.151.0
+
+### Changed
+
+- Update the managed IDE to code-server 4.151.0 and VS Code 1.151.0.
+
+### Fixed
+
+- Restore the built-in PDF preview, accept ports in proxy-domain hosts, and exclude `/healthz` requests with a query string from the activity heartbeat.
+
 ## [4.141.0-kk.2] - 2026-10-28
 
 Code v1.141.0
@@ -59,7 +71,31 @@ Code v1.141.0
 
 ### Fixed
 
-- A malformed session cookie that looks like a password hash no longer makes every request fail with a 500. It is now treated as an invalid cookie.
+- PDF files now open in the built-in PDF preview instead of getting stuck on
+  "Activating...".
+
+## [4.151.0](https://github.com/coder/code-server/releases/tag/v4.151.0) - 2026-12-17
+
+Code v1.151.0
+
+### Fixed
+
+- A malformed session cookie that looks like a password hash no longer makes
+  every request fail with a 500. It is now treated as an invalid cookie.
+
+### Changed
+
+- Update to Code 1.151.0
+- Cookies will now set `Secure` if the `Forwarded` or `X-Forwarded-Proto`
+  headers indicate `https`, and will not be set when those headers indicate
+  `http`. If those headers are missing or malformed, then `Secure` is set only
+  when code-server itself is handling https (essentially, when using
+  `--cert`). If you find code-server is or is not setting `Secure` as expected
+  with your reverse proxy, check your forwarding headers.
+- When checking argon2 hashes in the login cookie against the plain text
+  password, if the hash has different parameters than expected, the hash is
+  rejected. This is only the case when using a plain text password; hashed
+  passwords are not affected.
 
 ## [4.150.0](https://github.com/coder/code-server/releases/tag/v4.150.0) - 2026-12-10
 

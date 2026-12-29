@@ -75,13 +75,13 @@ Index: code-server/lib/vscode/src/vs/workbench/services/configuration/test/brows
 ===================================================================
 --- code-server.orig/lib/vscode/src/vs/workbench/services/configuration/test/browser/configurationService.test.ts
 +++ code-server/lib/vscode/src/vs/workbench/services/configuration/test/browser/configurationService.test.ts
-@@ -15,7 +15,7 @@ import { automationBackgroundConfigurationProperties, CHAT_AUTOMATIONS_RUN_IN_BACKGROUND_SETTING } from '../../../../../platform/agentHost/common/automationConfig.js';
+@@ -14,7 +14,7 @@ import { getGlobalConfigurationValue } from '../../../../../platform/agentHost/common/agentHostConfigurationSync.js';
  import { ConfigurationDefaultOverridesContribution, WorkspaceService } from '../../browser/configurationService.js';
  import { ConfigurationEditingErrorCode } from '../../common/configurationEditing.js';
  import { IFileService } from '../../../../../platform/files/common/files.js';
 -import { IWorkspaceContextService, WorkbenchState, IWorkspaceFoldersChangeEvent, ISingleFolderWorkspaceIdentifier, IWorkspaceIdentifier, IAnyWorkspaceIdentifier, WorkbenchMode } from '../../../../../platform/workspace/common/workspace.js';
 +import { IWorkspaceContextService, WorkbenchState, IWorkspaceFoldersChangeEvent, ISingleFolderWorkspaceIdentifier, IWorkspaceIdentifier, IAnyWorkspaceIdentifier, WorkbenchMode, Workspace, toWorkspaceFolder } from '../../../../../platform/workspace/common/workspace.js';
- import { ConfigurationTarget, IConfigurationService, IConfigurationChangeEvent } from '../../../../../platform/configuration/common/configuration.js';
+ import { ConfigurationTarget, IConfigurationService, IConfigurationChangeEvent, IConfigurationUpdateOptions } from '../../../../../platform/configuration/common/configuration.js';
  import { workbenchInstantiationService, RemoteFileSystemProvider, TestEnvironmentService, TestTextFileService } from '../../../../test/browser/workbenchTestServices.js';
  import { TestInstantiationService } from '../../../../../platform/instantiation/test/common/instantiationServiceMock.js';
 @@ -61,6 +61,7 @@ import { PolicyCategory } from '../../../../../base/common/policy.js';

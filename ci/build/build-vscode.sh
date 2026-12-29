@@ -46,6 +46,9 @@ patch-product-json() {
   # - Make Typescript server plugins run in the workspace.  We build the remote
   #   server version, so there is no browser distribution, and this key is not
   #   added automatically.
+  # - Make the PDF preview run in the workspace.  It is marked as a "ui"
+  #   extension, so in the browser Code tries to run it in the web worker, but
+  #   its browser build is missing for the same reason as above.
   #
   # Both core compilation and platform packaging read this file.
   git checkout -- product.json # Reset in case a previous build exited early.
@@ -88,6 +91,9 @@ patch-product-json() {
     },
     "extensionPointExtensionKind": {
       "typescriptServerPlugins": ["workspace"]
+    },
+    "extensionKind": {
+      "vscode.pdf-preview": ["ui", "workspace"]
     }
   }
 EOF
