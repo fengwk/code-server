@@ -83,9 +83,9 @@ describe("managed release", () => {
       .readFileSync(path.join(root, "patches/series"), "utf8")
       .split("\n")
       .filter((line) => line.length > 0)
-    assert.equal(series.length, 41)
+    assert.equal(series.length, 42)
     assert.equal(new Set(series).size, series.length)
-    assert.deepEqual(series.slice(-13), [
+    assert.deepEqual(series.slice(-14), [
       "csp-hashes.diff",
       "managed-runtime.diff",
       "managed-views.diff",
@@ -99,6 +99,7 @@ describe("managed release", () => {
       "studio-documents-credential.diff",
       "studio-documents-editor.diff",
       "studio-documents-dirty-indicator.diff",
+      "studio-managed-workspace-file.diff",
     ])
     const patch = fs.readFileSync(path.join(root, "patches/managed-views.diff"), "utf8")
     for (const file of [

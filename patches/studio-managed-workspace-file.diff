@@ -1,0 +1,88 @@
+diff --git a/lib/vscode/src/vs/workbench/services/textfile/common/studioDocumentsService.ts b/lib/vscode/src/vs/workbench/services/textfile/common/studioDocumentsService.ts
+index 9fb671747ed..56b7740bf9e 100644
+--- a/lib/vscode/src/vs/workbench/services/textfile/common/studioDocumentsService.ts
++++ b/lib/vscode/src/vs/workbench/services/textfile/common/studioDocumentsService.ts
+@@ -13,6 +13,8 @@ import { createDecorator } from '../../../../platform/instantiation/common/insta
+ import { IProductService } from '../../../../platform/product/common/productService.js';
+ import { PersistentConnectionEventType } from '../../../../platform/remote/common/remoteAgentConnection.js';
+ import { studioDocumentsChannelName } from '../../../../platform/remote/common/studioDocuments.js';
++import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
++import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
+ import { IPathService } from '../../path/common/pathService.js';
+ import { IRemoteAgentService } from '../../remote/common/remoteAgentService.js';
+ import { StudioDocumentOpen, StudioDocumentsSession } from './studioDocumentsSession.js';
+@@ -34,6 +36,8 @@ export class StudioDocumentsService extends Disposable implements IStudioDocumen
+ 		@IRemoteAgentService private readonly remoteAgent: Pick<IRemoteAgentService, '_serviceBrand' | 'getConnection'>,
+ 		@IPathService private readonly pathService: Pick<IPathService, '_serviceBrand' | 'getOperatingSystem'>,
+ 		@IProductService private readonly product: Pick<IProductService, '_serviceBrand' | 'studioManagedView'>,
++		@IWorkspaceContextService private readonly workspaceContextService: Pick<IWorkspaceContextService, '_serviceBrand' | 'getWorkspace'>,
++		@IUriIdentityService private readonly uriIdentityService: Pick<IUriIdentityService, '_serviceBrand' | 'extUri'>,
+ 	) {
+ 		super();
+ 	}
+@@ -69,6 +73,10 @@ export class StudioDocumentsService extends Disposable implements IStudioDocumen
+ 		if (!this.product.studioManagedView || resource.scheme !== Schemas.vscodeRemote || resource.authority !== this.remoteAgent.getConnection()?.remoteAuthority || resource.query || resource.fragment) {
+ 			return undefined;
+ 		}
++		// Workspace folder updates save this control file through the native JSON editing service.
++		if (this.uriIdentityService.extUri.isEqual(resource, this.workspaceContextService.getWorkspace().configuration)) {
++			return undefined;
++		}
+ 		try {
+ 			const session = await this.getSession();
+ 			if (!session) {
+diff --git a/lib/vscode/src/vs/workbench/services/textfile/test/common/studioDocumentsService.test.ts b/lib/vscode/src/vs/workbench/services/textfile/test/common/studioDocumentsService.test.ts
+index e364bbf42ab..6392040d602 100644
+--- a/lib/vscode/src/vs/workbench/services/textfile/test/common/studioDocumentsService.test.ts
++++ b/lib/vscode/src/vs/workbench/services/textfile/test/common/studioDocumentsService.test.ts
+@@ -7,10 +7,12 @@ import assert from 'assert';
+ import { Event } from '../../../../../base/common/event.js';
+ import { Schemas } from '../../../../../base/common/network.js';
+ import { OperatingSystem } from '../../../../../base/common/platform.js';
++import { extUri } from '../../../../../base/common/resources.js';
+ import { URI } from '../../../../../base/common/uri.js';
+ import { IChannel } from '../../../../../base/parts/ipc/common/ipc.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
+ import { studioDocumentsChannelName, StudioDocumentsRequest } from '../../../../../platform/remote/common/studioDocuments.js';
++import { Workspace } from '../../../../../platform/workspace/common/workspace.js';
+ import { IRemoteAgentConnection } from '../../../remote/common/remoteAgentService.js';
+ import { StudioDocumentsService } from '../../common/studioDocumentsService.js';
+ 
+@@ -19,17 +21,20 @@ suite('Studio documents workbench service', () => {
+ 	const remoteAuthority = 'workspace';
+ 	const remote = (path: string, authority = remoteAuthority) => URI.from({ scheme: Schemas.vscodeRemote, authority, path });
+ 	const managed = { _serviceBrand: undefined, studioManagedView: { viewId: 'test-view', bindingEpoch: '1', studioOrigin: 'https://test.example', viewStaticBase: '/test' } };
++	const workspace = new Workspace('test-workspace', [], false, remote('/C:/control/view.code-workspace'), () => false);
++	const workspaceContext = { _serviceBrand: undefined, getWorkspace: () => workspace };
++	const uriIdentity = { _serviceBrand: undefined, extUri };
+ 
+ 	test('does not activate collaboration for a native workbench or non-matching URI', async () => {
+ 		const noConnection = { _serviceBrand: undefined, getConnection: () => { throw new Error('Unexpected connection access'); } };
+ 		const pathService = { _serviceBrand: undefined, getOperatingSystem: async () => OperatingSystem.Linux };
+-		const native = disposables.add(new StudioDocumentsService(noConnection, pathService, { _serviceBrand: undefined }));
+-		const managedService = disposables.add(new StudioDocumentsService(noConnection, pathService, managed));
++		const native = disposables.add(new StudioDocumentsService(noConnection, pathService, { _serviceBrand: undefined }, workspaceContext, uriIdentity));
++		const managedService = disposables.add(new StudioDocumentsService(noConnection, pathService, managed, workspaceContext, uriIdentity));
+ 		assert.deepStrictEqual(await Promise.all([native.open(remote('/document.txt')), native.list(), managedService.open(URI.from({ scheme: Schemas.untitled, path: '/draft' }))]), [undefined, undefined, undefined]);
+ 	});
+ 
+ 	test('converts editor and dirty-list paths using the server OS and trusted remote authority', async () => {
+-		const paths = ['C:\\work\\test.txt', '\\\\server\\share\\test.txt'];
++		const paths = ['C:\\work\\test.code-workspace', '\\\\server\\share\\test.txt'];
+ 		const requests: StudioDocumentsRequest[] = [];
+ 		const channel: IChannel = {
+ 			listen: () => Event.None,
+@@ -54,10 +59,11 @@ suite('Studio documents workbench service', () => {
+ 				return channel as T;
+ 			}
+ 		};
+-		const service = disposables.add(new StudioDocumentsService({ _serviceBrand: undefined, getConnection: () => connection }, { _serviceBrand: undefined, getOperatingSystem: async () => OperatingSystem.Windows }, managed));
++		const service = disposables.add(new StudioDocumentsService({ _serviceBrand: undefined, getConnection: () => connection }, { _serviceBrand: undefined, getOperatingSystem: async () => OperatingSystem.Windows }, managed, workspaceContext, uriIdentity));
+ 		assert.strictEqual(await service.open(remote('/document.txt', 'other')), undefined);
++		assert.strictEqual(await service.open(workspace.configuration!), undefined);
+ 		const listed = await service.list();
+-		assert.deepStrictEqual(listed?.map(uri => [uri.authority, uri.path]), [[remoteAuthority, '/C:/work/test.txt'], [remoteAuthority, '//server/share/test.txt']]);
++		assert.deepStrictEqual(listed?.map(uri => [uri.authority, uri.path]), [[remoteAuthority, '/C:/work/test.code-workspace'], [remoteAuthority, '//server/share/test.txt']]);
+ 		assert.deepStrictEqual(await Promise.all(listed!.map(uri => service.open(uri))), [{ code: 'UNSUPPORTED' }, { code: 'UNSUPPORTED' }]);
+ 		assert.deepStrictEqual(requests.map(request => request.op === 'open' ? request.path : request.op), ['list', ...paths]);
+ 	});

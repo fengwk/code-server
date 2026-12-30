@@ -756,6 +756,7 @@ test.describe("managed views", () => {
 
   test.describe("shared documents", () => {
     const basename = "shared-draft.txt"
+    const emptyWorkspaceFile = "empty-directory.code-workspace"
     const bearer = "fixture-only-document-bearer"
     const autoSaveDelay = 300
     let draftText: string
@@ -797,7 +798,9 @@ test.describe("managed views", () => {
               return
             }
             if (pathname !== file) {
-              socket.send(JSON.stringify({ id, ok: false, code: "UNSUPPORTED" }))
+              // The real document bridge cannot open the managed workspace control file.
+              const code = pathname === path.join(project, emptyWorkspaceFile) ? "UNAVAILABLE" : "UNSUPPORTED"
+              socket.send(JSON.stringify({ id, ok: false, code }))
               return
             }
             if (op === "open") {
@@ -882,6 +885,13 @@ test.describe("managed views", () => {
           await new Promise<void>((resolve) => bridge.close(() => resolve()))
         }
       },
+    })
+
+    test("adding the first managed directory persists and reloads with collaboration enabled", async ({
+      browser,
+      codeServer,
+    }) => {
+      await verifyManagedDirectoryChange(codeServer, browser, emptyWorkspaceFile, true)
     })
 
     async function openSharedViews(browser: Browser, codeServer: CodeServer, secondAutoSave = false) {
@@ -1411,17 +1421,22 @@ test.describe("managed views", () => {
     })
   }
 
-  test("replacing the managed directory starts a new extension host with the new root", async ({
-    codeServer,
-    browser,
-  }) => {
+  async function verifyManagedDirectoryChange(
+    codeServer: CodeServer,
+    browser: Browser,
+    workspaceFile: string,
+    empty: boolean,
+  ) {
     const root = await codeServer.workspaceDir
     const initial = path.join(root, "initial")
     const next = path.join(root, "next")
-    const workspace = path.join(root, "directory.code-workspace")
+    const workspace = path.join(root, workspaceFile)
+    const otherWorkspace = path.join(root, "directory-other.code-workspace")
     await fs.mkdir(initial, { recursive: true })
     await fs.mkdir(next, { recursive: true })
-    await fs.writeFile(workspace, JSON.stringify({ folders: [{ path: initial }] }))
+    const otherConfig = JSON.stringify({ folders: [{ path: initial }] })
+    await fs.writeFile(workspace, empty ? JSON.stringify({ folders: [] }) : otherConfig)
+    await fs.writeFile(otherWorkspace, otherConfig)
     await fs.cp(
       path.join(__dirname, "extensions/managed-directory-extension"),
       path.join(root, "extensions/coder.managed-directory-extension-0.0.1"),
@@ -1429,6 +1444,7 @@ test.describe("managed views", () => {
     )
     const address = await codeServer.address()
     await register(address, VIEW_A, "1", workspace)
+    await register(address, VIEW_B, "1", otherWorkspace)
     const { context, page } = await openView(browser, address, VIEW_A, "1", workspace)
     const readReports = async (file: string) => {
       const contents = await fs.readFile(path.join(root, file), "utf8").catch((error) => {
@@ -1446,14 +1462,22 @@ test.describe("managed views", () => {
       await expect
         .poll(() => readReports("activations.jsonl"), { timeout: 15000 })
         .toEqual([
-          { pid: expect.any(Number), folders: [initial], storage: expect.any(String), viewId: VIEW_A, epoch: "1" },
+          {
+            pid: expect.any(Number),
+            folders: empty ? [] : [initial],
+            storage: expect.any(String),
+            viewId: VIEW_A,
+            epoch: "1",
+          },
         ])
       const [original] = await readReports("activations.jsonl")
       await openCommandPalette(page)
       const quickInput = page.frameLocator("iframe").locator(".quick-input-widget")
       await quickInput.locator("input").fill(">Test: Replace Managed Directory")
       await quickInput.getByText("Test: Replace Managed Directory", { exact: true }).click()
-      await expect.poll(() => readReports("directory-change.jsonl")).toEqual([{ accepted: true }, { observed: next }])
+      await expect
+        .poll(() => readReports("directory-change.jsonl"))
+        .toEqual([{ accepted: true }, { observed: next, persisted: true }])
       await Promise.all([
         expect.poll(() => pidAlive(original.pid), { timeout: 5000 }).toBe(false),
         expect
@@ -1462,10 +1486,19 @@ test.describe("managed views", () => {
       ])
       const [, successor] = await readReports("activations.jsonl")
       expect(successor.pid).not.toBe(original.pid)
+      expect(await fs.readFile(otherWorkspace, "utf8")).toBe(otherConfig)
     } finally {
       await context.close()
       expect((await close(address, VIEW_A, "1")).body.state).toBe("CLOSED")
+      expect((await close(address, VIEW_B, "1")).body.state).toBe("CLOSED")
     }
+  }
+
+  test("replacing the managed directory starts a new extension host with the new root", async ({
+    codeServer,
+    browser,
+  }) => {
+    await verifyManagedDirectoryChange(codeServer, browser, "directory.code-workspace", false)
   })
 
   test("route switch during the initial extension host handshake recovers activation and terminal", async ({
