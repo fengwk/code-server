@@ -375,7 +375,7 @@ describe("managed release", () => {
     )
     assert.deepEqual(
       packaging.strategy.matrix.include.map(({ runner }) => runner),
-      ["ubuntu-22.04", "ubuntu-22.04-arm", "windows-2022", "macos-15-intel", "macos-15"],
+      ["ubuntu-22.04", "ubuntu-22.04-arm", "windows-2022", "macos-15-intel", "macos-26"],
     )
     assert.doesNotMatch(workflow, /gulp core-ci|cache: pnpm|cache-dependency-path/)
     for (const job of [compile, packaging, publish]) {
