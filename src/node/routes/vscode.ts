@@ -12,6 +12,7 @@ import { isDevMode, vsRootPath } from "../constants"
 import { authenticated, ensureAuthenticated, ensureOrigin, redirect, replaceTemplates, self } from "../http"
 import type { ManagedViewRuntime } from "../managedViews"
 import { SocketProxyProvider } from "../socket"
+import { getStudioDocumentsToken } from "../studioDocuments"
 import { isFile } from "../util"
 import { type WebsocketRequest, Router as WsRouter } from "../wsRouter"
 
@@ -50,7 +51,11 @@ export type VSCodeModule = {
   // See ../../../lib/vscode/src/server-main.js:339.
   loadCodeWithNls(): Promise<{
     // See ../../../lib/vscode/src/vs/server/node/server.main.ts:72.
-    createServer(address: string | net.AddressInfo | null, args: CodeArgs): Promise<IVSCodeServerAPI>
+    createServer(
+      address: string | net.AddressInfo | null,
+      args: CodeArgs,
+      documentsToken?: string,
+    ): Promise<IVSCodeServerAPI>
     // See ../../../lib/vscode/src/vs/server/node/server.main.ts:65.
     spawnCli(args: CodeArgs): Promise<void>
   }>
@@ -72,14 +77,18 @@ async function loadVSCode(req: express.Request): Promise<IVSCodeServerAPI> {
   }
   const mod = (await eval(`import("${modPath}")`)) as VSCodeModule
   const serverModule = await mod.loadCodeWithNls()
-  return serverModule.createServer(null, {
-    ...(await toCodeArgs(req.args)),
-    "accept-server-license-terms": true,
-    // This seems to be used to make the connection token flags optional (when
-    // set to 1.63) but we have always included them.
-    compatibility: "1.64",
-    "without-connection-token": true,
-  })
+  return serverModule.createServer(
+    null,
+    {
+      ...(await toCodeArgs(req.args)),
+      "accept-server-license-terms": true,
+      // This seems to be used to make the connection token flags optional (when
+      // set to 1.63) but we have always included them.
+      compatibility: "1.64",
+      "without-connection-token": true,
+    },
+    getStudioDocumentsToken(),
+  )
 }
 
 // To prevent loading the module more than once at a time.  We also have the

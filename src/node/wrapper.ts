@@ -6,6 +6,7 @@ import * as rfs from "rotating-file-stream"
 import { Emitter } from "../common/emitter"
 import { DefaultedArgs, redactArgs } from "./cli"
 import { paths } from "./util"
+import { getStudioDocumentsToken, setStudioDocumentsToken } from "./studioDocuments"
 
 const timeoutInterval = 10000 // 10s, matches VS Code's timeouts.
 
@@ -67,6 +68,7 @@ export function onMessage<M, T extends M>(
 interface ParentHandshakeMessage {
   type: "handshake"
   args: DefaultedArgs
+  documentsToken?: string
 }
 
 interface ChildHandshakeMessage {
@@ -196,6 +198,7 @@ export class ChildProcess extends Process {
         args: redactArgs(message.args),
       }),
     )
+    setStudioDocumentsToken(message.documentsToken)
     return message.args
   }
 
@@ -413,7 +416,7 @@ export class ParentProcess extends Process {
     )
     this.logger.debug("got message", field("message", message))
     const args = typeof this.args["socket-fd"] === "number" ? { ...this.args, "socket-fd": CHILD_SOCKET_FD } : this.args
-    this.send(child, { type: "handshake", args })
+    this.send(child, { type: "handshake", args, documentsToken: getStudioDocumentsToken() })
   }
 
   /**
