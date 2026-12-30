@@ -201,7 +201,7 @@ jobs:
             const line = fs.readFileSync(process.argv[1], "utf8").split("\n").findLast(line => line.startsWith("[\"end\","));
             assert.ok(line, "shared-document browser test results are missing");
             const [, stats] = JSON.parse(line);
-            assert.ok(stats.tests >= 1, "the shared file editor regression must run");
+            assert.ok(stats.tests >= 2, "the shared file editor and draft tab mirror regressions must run");
             assert.equal(stats.passes, stats.tests);
             assert.equal(stats.failures, 0);
             assert.equal(stats.pending, 0);

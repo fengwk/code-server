@@ -208,6 +208,14 @@ after close and fresh registration. The storage suite
 checks both browser and remote storage, including checkpoint invalidation when a
 hidden document becomes visible.
 
+The shared-document browser suite also checks the internal `kkStudioDraft` tab
+mirror used for recovery after the view's streams are cut. Only a managed text
+file tab (or the modified side of a text diff) with a confirmed, dirty shared
+replica and no unconfirmed local changes carries the read-only `{path, revision}`
+reference. The path is the Daemon's canonical host path and the revision is a
+positive decimal string. The tab mirror carries no shared text and needs no
+renderer command at lease expiry.
+
 ## Release entry
 
 The [Managed release workflow](../.github/workflows/managed-release.yml) builds

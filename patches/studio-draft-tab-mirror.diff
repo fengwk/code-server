@@ -1,0 +1,645 @@
+diff --git a/lib/vscode/src/vs/platform/remote/common/studioDocuments.ts b/lib/vscode/src/vs/platform/remote/common/studioDocuments.ts
+index 7e313574267..4249247a300 100644
+--- a/lib/vscode/src/vs/platform/remote/common/studioDocuments.ts
++++ b/lib/vscode/src/vs/platform/remote/common/studioDocuments.ts
+@@ -6,6 +6,12 @@
+ export const studioDocumentsChannelName = 'kkStudioDocuments';
+ export const studioDocumentsFrameLimit = 16 * 1024 * 1024;
+ 
++/** Internal evidence of an already persisted shared draft, not its contents. */
++export interface StudioDraftReference {
++	readonly path: string;
++	readonly revision: string;
++}
++
+ export interface StudioDocument {
+ 	readonly path: string;
+ 	readonly revision: string;
+diff --git a/lib/vscode/src/vs/workbench/api/browser/mainThreadEditorTabs.ts b/lib/vscode/src/vs/workbench/api/browser/mainThreadEditorTabs.ts
+index 6cbc65fc7ad..e422bfc8d8a 100644
+--- a/lib/vscode/src/vs/workbench/api/browser/mainThreadEditorTabs.ts
++++ b/lib/vscode/src/vs/workbench/api/browser/mainThreadEditorTabs.ts
+@@ -9,6 +9,7 @@ import { isEqual } from '../../../base/common/resources.js';
+ import { URI } from '../../../base/common/uri.js';
+ import { IConfigurationService } from '../../../platform/configuration/common/configuration.js';
+ import { ILogService } from '../../../platform/log/common/log.js';
++import type { StudioDraftReference } from '../../../platform/remote/common/studioDocuments.js';
+ import { AnyInputDto, ExtHostContext, IEditorTabDto, IEditorTabGroupDto, IExtHostEditorTabsShape, MainContext, MainThreadEditorTabsShape, TabInputKind, TabModelOperationKind, TextDiffInputDto } from '../common/extHost.protocol.js';
+ import { EditorResourceAccessor, GroupModelChangeKind, SideBySideEditor } from '../../common/editor.js';
+ import { DiffEditorInput } from '../../common/editor/diffEditorInput.js';
+@@ -19,6 +20,7 @@ import { AbstractTextResourceEditorInput } from '../../common/editor/textResourc
+ import { ChatEditorInput } from '../../contrib/chat/browser/widgetHosts/editor/chatEditorInput.js';
+ import { CustomEditorInput } from '../../contrib/customEditor/browser/customEditorInput.js';
+ import { isCustomEditorCompatibleInput } from '../../contrib/customEditor/common/customEditor.js';
++import { FileEditorInput } from '../../contrib/files/browser/editors/fileEditorInput.js';
+ import { InteractiveEditorInput } from '../../contrib/interactive/browser/interactiveEditorInput.js';
+ import { MergeEditorInput } from '../../contrib/mergeEditor/browser/mergeEditorInput.js';
+ import { MultiDiffEditorInput } from '../../contrib/multiDiffEditor/browser/multiDiffEditorInput.js';
+@@ -30,8 +32,12 @@ import { GroupDirection, IEditorGroup, IEditorGroupsService, preferredSideBySide
+ import { IEditorsChangeEvent, IEditorService, SIDE_GROUP } from '../../services/editor/common/editorService.js';
+ import { extHostNamedCustomer, IExtHostContext } from '../../services/extensions/common/extHostCustomers.js';
+ 
++interface MutableEditorTabDto extends IEditorTabDto {
++	kkStudioDraft?: StudioDraftReference;
++}
++
+ interface TabInfo {
+-	tab: IEditorTabDto;
++	tab: MutableEditorTabDto;
+ 	group: IEditorGroup;
+ 	editorInput: EditorInput;
+ }
+@@ -48,6 +54,7 @@ export class MainThreadEditorTabs implements MainThreadEditorTabsShape {
+ 	private readonly _tabInfoLookup: Map<string, TabInfo> = new Map();
+ 	// Tracks resource-change listeners for currently open multi-diff tabs
+ 	private readonly _multiDiffEditorInputListeners: DisposableMap<string> = new DisposableMap();
++	private readonly _studioDraftListeners = new DisposableMap<string>();
+ 	// The group that the extension host knows as the active one
+ 	private _activeGroupId: number | undefined;
+ 
+@@ -72,6 +79,7 @@ export class MainThreadEditorTabs implements MainThreadEditorTabsShape {
+ 		}));
+ 
+ 		this._dispoables.add(this._multiDiffEditorInputListeners);
++		this._dispoables.add(this._studioDraftListeners);
+ 
+ 		// Focus moving to another editor part, such as one of another window, changes the active group
+ 		// without that group activating within its part
+@@ -102,9 +110,9 @@ export class MainThreadEditorTabs implements MainThreadEditorTabsShape {
+ 	 * @param group The group the tab is in
+ 	 * @returns A tab object
+ 	 */
+-	private _buildTabObject(group: IEditorGroup, editor: EditorInput, editorIndex: number): IEditorTabDto {
++	private _buildTabObject(group: IEditorGroup, editor: EditorInput, editorIndex: number): MutableEditorTabDto {
+ 		const editorId = editor.editorId;
+-		const tab: IEditorTabDto = {
++		const tab: MutableEditorTabDto = {
+ 			id: this._generateTabId(editor, group.id),
+ 			label: editor.getName(),
+ 			editorId,
+@@ -114,9 +122,44 @@ export class MainThreadEditorTabs implements MainThreadEditorTabsShape {
+ 			isActive: group.isActive(editor),
+ 			isDirty: editor.isDirty()
+ 		};
++		this._updateStudioDraft(tab, this._studioDraftInput(tab, editor));
+ 		return tab;
+ 	}
+ 
++	private _studioDraftInput(tab: IEditorTabDto, editor: EditorInput): FileEditorInput | undefined {
++		if (tab.input.kind === TabInputKind.TextDiffInput && editor instanceof DiffEditorInput && !editor.forceOpenAsBinary) {
++			editor = editor.modified;
++		} else if (tab.input.kind !== TabInputKind.TextInput) {
++			return undefined;
++		}
++		return editor instanceof FileEditorInput ? editor : undefined;
++	}
++
++	private _updateStudioDraft(tab: MutableEditorTabDto, input: FileEditorInput | undefined): boolean {
++		const draft = tab.isDirty ? input?.studioDraft : undefined;
++		if (tab.kkStudioDraft?.path === draft?.path && tab.kkStudioDraft?.revision === draft?.revision) {
++			return false;
++		}
++		if (draft) {
++			tab.kkStudioDraft = draft;
++		} else {
++			delete tab.kkStudioDraft;
++		}
++		return true;
++	}
++
++	private _listenForStudioDraftChanges(groupId: number, tab: MutableEditorTabDto, editor: EditorInput): void {
++		const input = this._studioDraftInput(tab, editor);
++		if (input) {
++			this._studioDraftListeners.set(tab.id, input.onDidChangeStudioDraft(() => {
++				const index = this._groupLookup.get(groupId)?.tabs.indexOf(tab) ?? -1;
++				if (index >= 0 && this._updateStudioDraft(tab, input)) {
++					this._proxy.$acceptTabOperation({ groupId, index, tabDto: tab, kind: TabModelOperationKind.TAB_UPDATE });
++				}
++			}));
++		}
++	}
++
+ 	private _editorInputToDto(editor: EditorInput): AnyInputDto {
+ 
+ 		if (editor instanceof MergeEditorInput) {
+@@ -260,7 +303,9 @@ export class MainThreadEditorTabs implements MainThreadEditorTabsShape {
+ 		} else {
+ 			resourceString = `${resource?.primary?.toString()}-${resource?.secondary?.toString()}`;
+ 		}
+-		return `${groupId}~${editor.editorId}-${editor.typeId}-${resourceString} `;
++		// Text and binary diffs can coexist for the same pair of resources.
++		const binary = editor instanceof DiffEditorInput && editor.forceOpenAsBinary ? '~binary' : '';
++		return `${groupId}~${editor.editorId}-${editor.typeId}-${resourceString} ${binary}`;
+ 	}
+ 
+ 	/**
+@@ -328,6 +373,7 @@ export class MainThreadEditorTabs implements MainThreadEditorTabsShape {
+ 		// Update lookup
+ 		const tabId = this._generateTabId(editorInput, groupId);
+ 		this._tabInfoLookup.set(tabId, { group, editorInput, tab: tabObject });
++		this._listenForStudioDraftChanges(groupId, tabObject, editorInput);
+ 
+ 		if (editorInput instanceof MultiDiffEditorInput) {
+ 			this._multiDiffEditorInputListeners.set(tabId, Event.fromObservableLight(editorInput.resources)(() => {
+@@ -380,11 +426,12 @@ export class MainThreadEditorTabs implements MainThreadEditorTabsShape {
+ 		// Update lookup
+ 		this._tabInfoLookup.delete(removedTab[0].id);
+ 		this._multiDiffEditorInputListeners.deleteAndDispose(removedTab[0].id);
++		this._studioDraftListeners.deleteAndDispose(removedTab[0].id);
+ 
+ 		this._proxy.$acceptTabOperation({
+ 			groupId,
+ 			index: editorIndex,
+-			tabDto: removedTab[0],
++			tabDto: { ...removedTab[0], kkStudioDraft: undefined },
+ 			kind: TabModelOperationKind.TAB_CLOSE
+ 		});
+ 	}
+@@ -436,6 +483,7 @@ export class MainThreadEditorTabs implements MainThreadEditorTabsShape {
+ 			return;
+ 		}
+ 		tabInfo.tab.isDirty = editor.isDirty();
++		this._updateStudioDraft(tabInfo.tab, this._studioDraftInput(tabInfo.tab, editor));
+ 		this._proxy.$acceptTabOperation({
+ 			groupId,
+ 			index: editorIndex,
+@@ -535,6 +583,7 @@ export class MainThreadEditorTabs implements MainThreadEditorTabsShape {
+ 		this._tabGroupModel = [];
+ 		this._groupLookup.clear();
+ 		this._tabInfoLookup.clear();
++		this._studioDraftListeners.clearAndDisposeAll();
+ 		let tabs: IEditorTabDto[] = [];
+ 		for (const group of this._editorGroupsService.groups) {
+ 			const currentTabGroupModel: IEditorTabGroupDto = {
+@@ -545,6 +594,7 @@ export class MainThreadEditorTabs implements MainThreadEditorTabsShape {
+ 			};
+ 			group.editors.forEach((editor, editorIndex) => {
+ 				const tab = this._buildTabObject(group, editor, editorIndex);
++				this._listenForStudioDraftChanges(group.id, tab, editor);
+ 				tabs.push(tab);
+ 				// Add information about the tab to the lookup
+ 				this._tabInfoLookup.set(this._generateTabId(editor, group.id), {
+diff --git a/lib/vscode/src/vs/workbench/api/common/extHost.protocol.ts b/lib/vscode/src/vs/workbench/api/common/extHost.protocol.ts
+index e76696ffe99..90930b6e812 100644
+--- a/lib/vscode/src/vs/workbench/api/common/extHost.protocol.ts
++++ b/lib/vscode/src/vs/workbench/api/common/extHost.protocol.ts
+@@ -54,6 +54,7 @@ import { IProgressOptions, IProgressStep } from '../../../platform/progress/comm
+ import { NotificationTelemetryId } from '../../../platform/notification/common/notificationTelemetry.js';
+ import * as quickInput from '../../../platform/quickinput/common/quickInput.js';
+ import { IRemoteConnectionData, TunnelDescription } from '../../../platform/remote/common/remoteAuthorityResolver.js';
++import type { StudioDraftReference } from '../../../platform/remote/common/studioDocuments.js';
+ import { AuthInfo, Credentials } from '../../../platform/request/common/request.js';
+ import { ClassifiedEvent, IGDPRProperty, OmitMetadata, StrictPropertyCheck } from '../../../platform/telemetry/common/gdprTypings.js';
+ import { TelemetryLevel } from '../../../platform/telemetry/common/telemetry.js';
+@@ -1043,6 +1044,7 @@ export interface IEditorTabDto {
+ 	isPinned: boolean;
+ 	isPreview: boolean;
+ 	isDirty: boolean;
++	readonly kkStudioDraft?: StudioDraftReference;
+ }
+ 
+ export interface IExtHostEditorTabsShape {
+diff --git a/lib/vscode/src/vs/workbench/api/common/extHostEditorTabs.ts b/lib/vscode/src/vs/workbench/api/common/extHostEditorTabs.ts
+index 510f5b21547..2271524b5ac 100644
+--- a/lib/vscode/src/vs/workbench/api/common/extHostEditorTabs.ts
++++ b/lib/vscode/src/vs/workbench/api/common/extHostEditorTabs.ts
+@@ -8,6 +8,7 @@ import { Emitter } from '../../../base/common/event.js';
+ import { assertReturnsDefined } from '../../../base/common/types.js';
+ import { URI } from '../../../base/common/uri.js';
+ import { createDecorator } from '../../../platform/instantiation/common/instantiation.js';
++import type { StudioDraftReference } from '../../../platform/remote/common/studioDocuments.js';
+ import { IEditorTabDto, IEditorTabGroupDto, IExtHostEditorTabsShape, MainContext, MainThreadEditorTabsShape, TabInputKind, TabModelOperationKind, TabOperation } from './extHost.protocol.js';
+ import { IExtHostRpcService } from './extHostRpcService.js';
+ import * as typeConverters from './extHostTypeConverters.js';
+@@ -26,6 +27,7 @@ type AnyTabInput = TextTabInput | TextDiffTabInput | TextMultiDiffTabInput | Cus
+ class ExtHostEditorTab {
+ 	private _apiObject: vscode.Tab | undefined;
+ 	private _dto!: IEditorTabDto;
++	private _studioDraft: StudioDraftReference | undefined;
+ 	private _input: AnyTabInput | undefined;
+ 	private _parentGroup: ExtHostEditorTabGroup;
+ 	private readonly _activeTabIdGetter: () => string;
+@@ -40,7 +42,7 @@ class ExtHostEditorTab {
+ 		if (!this._apiObject) {
+ 			// Don't want to lose reference to parent `this` in the getters
+ 			const that = this;
+-			const obj: vscode.Tab = {
++			const obj = {
+ 				get isActive() {
+ 					// We use a getter function here to always ensure at most 1 active tab per group and prevent iteration for being required
+ 					return that._dto.id === that._activeTabIdGetter();
+@@ -54,6 +56,9 @@ class ExtHostEditorTab {
+ 				get isDirty() {
+ 					return that._dto.isDirty;
+ 				},
++				get kkStudioDraft() {
++					return that._studioDraft;
++				},
+ 				get isPinned() {
+ 					return that._dto.isPinned;
+ 				},
+@@ -76,6 +81,12 @@ class ExtHostEditorTab {
+ 	acceptDtoUpdate(dto: IEditorTabDto) {
+ 		this._dto = dto;
+ 		this._input = this._initInput();
++		const draft = dto.kkStudioDraft;
++		this._studioDraft = draft && Object.freeze({ path: draft.path, revision: draft.revision });
++	}
++
++	clearStudioDraft(): void {
++		this._studioDraft = undefined;
+ 	}
+ 
+ 	private _initInput() {
+@@ -185,11 +196,15 @@ class ExtHostEditorTabGroup {
+ 			}
+ 			const existing = existingTabsById.get(tabDto.id);
+ 			if (existing) {
++				existingTabsById.delete(tabDto.id);
+ 				existing.acceptDtoUpdate(tabDto);
+ 				return existing;
+ 			}
+ 			return new ExtHostEditorTab(tabDto, this, () => this.activeTabId());
+ 		});
++		for (const closed of existingTabsById.values()) {
++			closed.clearStudioDraft();
++		}
+ 	}
+ 
+ 	acceptTabOperation(operation: TabOperation): ExtHostEditorTab {
+@@ -210,6 +225,7 @@ class ExtHostEditorTabGroup {
+ 			if (tab.tabId === this._activeTabId) {
+ 				this._activeTabId = '';
+ 			}
++			tab.clearStudioDraft();
+ 			return tab;
+ 		} else if (operation.kind === TabModelOperationKind.TAB_MOVE) {
+ 			if (operation.oldIndex === undefined) {
+@@ -312,7 +328,15 @@ export class ExtHostEditorTabs implements IExtHostEditorTabs {
+ 		const groupIdsAfter = new Set(tabGroups.map(dto => dto.groupId));
+ 		const diff = diffSets(groupIdsBefore, groupIdsAfter);
+ 
+-		const closed: vscode.TabGroup[] = this._extHostTabGroups.filter(group => diff.removed.includes(group.groupId)).map(group => group.apiObject);
++		const closed: vscode.TabGroup[] = [];
++		for (const group of this._extHostTabGroups) {
++			if (diff.removed.includes(group.groupId)) {
++				for (const tab of group.tabs) {
++					tab.clearStudioDraft();
++				}
++				closed.push(group.apiObject);
++			}
++		}
+ 		const opened: vscode.TabGroup[] = [];
+ 		const changed: vscode.TabGroup[] = [];
+ 
+diff --git a/lib/vscode/src/vs/workbench/common/editor/diffEditorInput.ts b/lib/vscode/src/vs/workbench/common/editor/diffEditorInput.ts
+index 554a655c82c..69933d9513d 100644
+--- a/lib/vscode/src/vs/workbench/common/editor/diffEditorInput.ts
++++ b/lib/vscode/src/vs/workbench/common/editor/diffEditorInput.ts
+@@ -66,7 +66,7 @@ export class DiffEditorInput extends SideBySideEditorInput implements IDiffEdito
+ 		preferredDescription: string | undefined,
+ 		readonly original: EditorInput,
+ 		readonly modified: EditorInput,
+-		private readonly forceOpenAsBinary: boolean | undefined,
++		readonly forceOpenAsBinary: boolean | undefined,
+ 		@IEditorService editorService: IEditorService
+ 	) {
+ 		super(preferredName, preferredDescription, original, modified, editorService);
+diff --git a/lib/vscode/src/vs/workbench/contrib/files/browser/editors/fileEditorInput.ts b/lib/vscode/src/vs/workbench/contrib/files/browser/editors/fileEditorInput.ts
+index 48b195d8c3a..5df28350f7f 100644
+--- a/lib/vscode/src/vs/workbench/contrib/files/browser/editors/fileEditorInput.ts
++++ b/lib/vscode/src/vs/workbench/contrib/files/browser/editors/fileEditorInput.ts
+@@ -19,13 +19,14 @@ import { ILabelService } from '../../../../../platform/label/common/label.js';
+ import { IFilesConfigurationService } from '../../../../services/filesConfiguration/common/filesConfigurationService.js';
+ import { IEditorService } from '../../../../services/editor/common/editorService.js';
+ import { isEqual } from '../../../../../base/common/resources.js';
+-import { Event } from '../../../../../base/common/event.js';
++import { Emitter, Event } from '../../../../../base/common/event.js';
+ import { Schemas } from '../../../../../base/common/network.js';
+ import { createTextBufferFactory } from '../../../../../editor/common/model/textModel.js';
+ import { IPathService } from '../../../../services/path/common/pathService.js';
+ import { ITextResourceConfigurationService } from '../../../../../editor/common/services/textResourceConfiguration.js';
+ import { IMarkdownString } from '../../../../../base/common/htmlContent.js';
+ import { ICustomEditorLabelService } from '../../../../services/editor/common/customEditorLabelService.js';
++import { StudioDraftReference } from '../../../../../platform/remote/common/studioDocuments.js';
+ 
+ const enum ForceOpenAs {
+ 	None,
+@@ -85,6 +86,12 @@ export class FileEditorInput extends AbstractTextResourceEditorInput implements
+ 	private cachedTextFileModelReference: IReference<ITextFileEditorModel> | undefined = undefined;
+ 
+ 	private readonly modelListeners = this._register(new DisposableStore());
++	private readonly _onDidChangeStudioDraft = this._register(new Emitter<void>());
++	readonly onDidChangeStudioDraft = this._onDidChangeStudioDraft.event;
++
++	get studioDraft(): StudioDraftReference | undefined {
++		return this.forceOpenAs !== ForceOpenAs.Binary && this.model?.isResolved() ? this.model.sharedDocument?.draftReference : undefined;
++	}
+ 
+ 	constructor(
+ 		resource: URI,
+@@ -143,9 +150,13 @@ export class FileEditorInput extends AbstractTextResourceEditorInput implements
+ 		// Once the text file model is created, we keep it inside
+ 		// the input to be able to implement some methods properly
+ 		if (isEqual(model.resource, this.resource)) {
++			const wasShared = !!this.model?.sharedDocument;
+ 			this.model = model;
+ 
+ 			this.registerModelListeners(model);
++			if (wasShared || model.sharedDocument) {
++				this._onDidChangeStudioDraft.fire();
++			}
+ 		}
+ 	}
+ 
+@@ -156,6 +167,7 @@ export class FileEditorInput extends AbstractTextResourceEditorInput implements
+ 
+ 		// re-emit some events from the model
+ 		this.modelListeners.add(model.onDidChangeDirty(() => this._onDidChangeDirty.fire()));
++		this.modelListeners.add(model.onDidChangeSharedDocument(() => this._onDidChangeStudioDraft.fire()));
+ 		this.modelListeners.add(model.onDidChangeReadonly(() => this._onDidChangeCapabilities.fire()));
+ 
+ 		// important: treat save errors as potential dirty change because
+@@ -167,6 +179,9 @@ export class FileEditorInput extends AbstractTextResourceEditorInput implements
+ 		this.modelListeners.add(Event.once(model.onWillDispose)(() => {
+ 			this.modelListeners.clear();
+ 			this.model = undefined;
++			if (model.sharedDocument) {
++				this._onDidChangeStudioDraft.fire();
++			}
+ 		}));
+ 	}
+ 
+@@ -302,11 +317,19 @@ export class FileEditorInput extends AbstractTextResourceEditorInput implements
+ 	}
+ 
+ 	setForceOpenAsText(): void {
++		const wasBinary = this.forceOpenAs === ForceOpenAs.Binary;
+ 		this.forceOpenAs = ForceOpenAs.Text;
++		if (wasBinary && this.model?.sharedDocument) {
++			this._onDidChangeStudioDraft.fire();
++		}
+ 	}
+ 
+ 	setForceOpenAsBinary(): void {
++		const wasBinary = this.forceOpenAs === ForceOpenAs.Binary;
+ 		this.forceOpenAs = ForceOpenAs.Binary;
++		if (!wasBinary && this.model?.sharedDocument) {
++			this._onDidChangeStudioDraft.fire();
++		}
+ 	}
+ 
+ 	override isDirty(): boolean {
+@@ -480,7 +503,11 @@ export class FileEditorInput extends AbstractTextResourceEditorInput implements
+ 	override dispose(): void {
+ 
+ 		// Model
++		const wasShared = !!this.model?.sharedDocument;
+ 		this.model = undefined;
++		if (wasShared) {
++			this._onDidChangeStudioDraft.fire();
++		}
+ 
+ 		// Model reference
+ 		this.disposeModelReference();
+diff --git a/lib/vscode/src/vs/workbench/services/textfile/common/studioDocumentsSession.ts b/lib/vscode/src/vs/workbench/services/textfile/common/studioDocumentsSession.ts
+index 099ed85735f..319070b3956 100644
+--- a/lib/vscode/src/vs/workbench/services/textfile/common/studioDocumentsSession.ts
++++ b/lib/vscode/src/vs/workbench/services/textfile/common/studioDocumentsSession.ts
+@@ -9,7 +9,7 @@ import { Disposable, IReference } from '../../../../base/common/lifecycle.js';
+ import { generateUuid } from '../../../../base/common/uuid.js';
+ import { IChannel } from '../../../../base/parts/ipc/common/ipc.js';
+ import { StringEdit } from '../../../../editor/common/core/edits/stringEdit.js';
+-import { StudioDocument, StudioDocumentsChange, StudioDocumentsFailure, StudioDocumentsOperation, StudioDocumentsReply } from '../../../../platform/remote/common/studioDocuments.js';
++import { StudioDocument, StudioDocumentsChange, StudioDocumentsFailure, StudioDocumentsOperation, StudioDocumentsReply, StudioDraftReference } from '../../../../platform/remote/common/studioDocuments.js';
+ import { StudioDocumentReplica, studioDocumentDiff } from './studioDocumentReplica.js';
+ 
+ export type StudioDocumentOpen = { readonly copy: IReference<StudioDocumentCopy> } | { readonly code: StudioDocumentsFailure };
+@@ -146,6 +146,15 @@ export class StudioDocumentCopy extends Disposable {
+ 	get text(): string { return this.replica.text; }
+ 	get dirty(): boolean { return this.replica.dirty; }
+ 	get unconfirmed(): boolean { return this.replica.unconfirmed; }
++
++	get draftReference(): StudioDraftReference | undefined {
++		const { dirty, path, revision } = this.replica.document;
++		// Use the confirmed Daemon path, never the editor's URI (which can be an alias).
++		if (this.disposed || !dirty || this.unconfirmed || this.replica.blocked || !/^[1-9]\d*$/.test(revision)) {
++			return undefined;
++		}
++		return { path, revision };
++	}
+ 	get conflictingDocument(): StudioDocument | undefined { return this.replica.conflictingDocument; }
+ 	get diskConflict(): boolean { return this.replica.document.conflict; }
+ 	get error(): StudioDocumentsFailure | undefined { return this._error; }
+diff --git a/lib/vscode/src/vs/workbench/services/textfile/common/textfiles.ts b/lib/vscode/src/vs/workbench/services/textfile/common/textfiles.ts
+index 3562cb13190..23700849ef4 100644
+--- a/lib/vscode/src/vs/workbench/services/textfile/common/textfiles.ts
++++ b/lib/vscode/src/vs/workbench/services/textfile/common/textfiles.ts
+@@ -550,6 +550,7 @@ export const enum TextFileReconcileResult {
+ 
+ export interface ITextFileEditorModel extends ITextEditorModel, IEncodingSupport, ILanguageSupport, IWorkingCopy {
+ 	readonly sharedDocument?: import('./studioDocumentsSession.js').StudioDocumentCopy;
++	readonly onDidChangeSharedDocument: Event<void>;
+ 
+ 	readonly onDidSave: Event<ITextFileEditorModelSaveEvent>;
+ 	readonly onDidSaveError: Event<void>;
+diff --git a/lib/vscode/src/vs/workbench/services/textfile/test/browser/studioSharedEditor.test.ts b/lib/vscode/src/vs/workbench/services/textfile/test/browser/studioSharedEditor.test.ts
+index 22cc52c867c..e9e9091a560 100644
+--- a/lib/vscode/src/vs/workbench/services/textfile/test/browser/studioSharedEditor.test.ts
++++ b/lib/vscode/src/vs/workbench/services/textfile/test/browser/studioSharedEditor.test.ts
+@@ -4,17 +4,29 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import assert from 'assert';
++import { DeferredPromise } from '../../../../../base/common/async.js';
+ import { VSBuffer } from '../../../../../base/common/buffer.js';
+-import { Event } from '../../../../../base/common/event.js';
++import { Emitter, Event } from '../../../../../base/common/event.js';
+ import { URI } from '../../../../../base/common/uri.js';
++import { mock } from '../../../../../base/test/common/mock.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
+ import { Range } from '../../../../../editor/common/core/range.js';
+ import { shouldSynchronizeModel } from '../../../../../editor/common/model.js';
++import { TestConfigurationService } from '../../../../../platform/configuration/test/common/testConfigurationService.js';
+ import { FileService } from '../../../../../platform/files/common/fileService.js';
+ import { InMemoryFileSystemProvider } from '../../../../../platform/files/common/inMemoryFilesystemProvider.js';
+ import { NullLogService } from '../../../../../platform/log/common/log.js';
+-import { StudioDocument, StudioDocumentsRequest } from '../../../../../platform/remote/common/studioDocuments.js';
+-import { SaveReason } from '../../../../common/editor.js';
++import { StudioDocument, StudioDocumentsRequest, StudioDraftReference } from '../../../../../platform/remote/common/studioDocuments.js';
++import { MainThreadEditorTabs } from '../../../../api/browser/mainThreadEditorTabs.js';
++import { IEditorTabDto, IExtHostEditorTabsShape, MainThreadEditorTabsShape, TabModelOperationKind } from '../../../../api/common/extHost.protocol.js';
++import { ExtHostEditorTabs } from '../../../../api/common/extHostEditorTabs.js';
++import { SingleProxyRPCProtocol } from '../../../../api/test/common/testRPCProtocol.js';
++import { EditorsOrder, SaveReason } from '../../../../common/editor.js';
++import { DiffEditorInput } from '../../../../common/editor/diffEditorInput.js';
++import { EditorGroupModel } from '../../../../common/editor/editorGroupModel.js';
++import { EditorInput } from '../../../../common/editor/editorInput.js';
++import { IEditorGroup, IEditorGroupsService } from '../../../editor/common/editorGroupsService.js';
++import { IEditorService } from '../../../editor/common/editorService.js';
+ import { createFileEditorInput, workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
+ import { BrowserTextFileService } from '../../browser/browserTextFileService.js';
+ import { IStudioDocumentsService } from '../../common/studioDocumentsService.js';
+@@ -85,4 +97,162 @@ suite('Studio shared file editor', () => {
+ 		assert.strictEqual(model.sharedDocument.acceptShared(conflicting, model.sharedDocument.text), true);
+ 		assert.deepStrictEqual([text.getLineContent(1), model.isDirty(), model.isModified()], ['peer>a', true, false]);
+ 	});
++
++	test('mirrors only confirmed dirty draft references across the tab lifecycle', async () => {
++		const resource = URI.parse('vscode-remote://test/alias.txt');
++		const nativeResource = URI.parse('vscode-remote://test/native.txt');
++		const path = '/canonical/shared.txt';
++		const files = disposables.add(new FileService(new NullLogService()));
++		disposables.add(files.registerProvider(resource.scheme, disposables.add(new InMemoryFileSystemProvider())));
++		await files.writeFile(nativeResource, VSBuffer.fromString('disk'));
++		const instantiation = disposables.add(workbenchInstantiationService({
++			fileService: () => files,
++			textFileService: service => disposables.add(service.createInstance(BrowserTextFileService)),
++		}, disposables));
++		let document: StudioDocument = { path, revision: '1', text: 'shared body', dirty: true, conflict: false };
++		const editStarted = new DeferredPromise<void>();
++		const acknowledge = new DeferredPromise<void>();
++		const session = disposables.add(new StudioDocumentsSession({
++			listen: () => Event.None,
++			call: async <T>(_command: string, request: StudioDocumentsRequest) => {
++				if (request.op === 'edit') {
++					assert.deepStrictEqual([request.path, request.revision], [path, '1']);
++					void editStarted.complete();
++					await acknowledge.p;
++					document = { ...document, revision: '2', text: request.text };
++				}
++				return { id: request.id, ok: true, document } as T;
++			}
++		}));
++		instantiation.stub(IStudioDocumentsService, {
++			_serviceBrand: undefined,
++			open: async uri => uri.path === resource.path ? session.open(uri.path) : undefined,
++			list: async () => [resource],
++		});
++		const shared = disposables.add(createFileEditorInput(instantiation, resource));
++		const native = disposables.add(createFileEditorInput(instantiation, nativeResource));
++		const diff = disposables.add(instantiation.createInstance(DiffEditorInput, undefined, undefined, native, shared, false));
++		const reverse = disposables.add(instantiation.createInstance(DiffEditorInput, undefined, undefined, shared, native, false));
++		const binary = disposables.add(instantiation.createInstance(DiffEditorInput, undefined, undefined, native, shared, true));
++		const groupModel = disposables.add(instantiation.createInstance(EditorGroupModel, undefined));
++		for (const editor of [shared, diff, native, reverse, binary]) {
++			groupModel.openEditor(editor, { pinned: true });
++		}
++		const group = new class extends mock<IEditorGroup>() {
++			override readonly id = groupModel.id;
++			override get editors() { return groupModel.getEditors(EditorsOrder.SEQUENTIAL); }
++			override isActive(editor: EditorInput) { return groupModel.isActive(editor); }
++			override isPinned(index: number) { return groupModel.isPinned(index); }
++			override isSticky(index: number) { return groupModel.isSticky(index); }
++		}();
++		const rebuild = disposables.add(new Emitter<IEditorGroup>());
++		const groups = new class extends mock<IEditorGroupsService>() {
++			override readonly activeGroup = group;
++			override readonly groups = [group];
++			override readonly whenReady = Promise.resolve();
++			override readonly onDidAddGroup = rebuild.event;
++			override readonly onDidRemoveGroup = Event.None;
++			override readonly onDidChangeActiveGroup = Event.None;
++			override getGroups() { return this.groups; }
++			override getGroup() { return group; }
++		}();
++		const editors = new class extends mock<IEditorService>() {
++			override readonly onDidEditorsChange = Event.map(groupModel.onDidModelChange, event => ({ groupId: group.id, event }));
++		}();
++		const host = new ExtHostEditorTabs(SingleProxyRPCProtocol(new class extends mock<MainThreadEditorTabsShape>() { }));
++		const wire = <T>(value: T): T => JSON.parse(JSON.stringify(value));
++		const checkDto = (dto: IEditorTabDto) => {
++			if (dto.kkStudioDraft) {
++				assert.deepStrictEqual(dto.kkStudioDraft, { path, revision: document.revision });
++			}
++		};
++		let updates = 0;
++		const proxy: IExtHostEditorTabsShape = {
++			$acceptEditorTabModel: dto => {
++				for (const group of dto) {
++					group.tabs.forEach(checkDto);
++				}
++				host.$acceptEditorTabModel(wire(dto));
++			},
++			$acceptTabGroupUpdate: dto => host.$acceptTabGroupUpdate(wire(dto)),
++			$acceptTabOperation: op => {
++				checkDto(op.tabDto);
++				if (op.kind === TabModelOperationKind.TAB_UPDATE) {
++					updates++;
++				}
++				host.$acceptTabOperation(wire(op));
++			},
++		};
++		disposables.add(new MainThreadEditorTabs(SingleProxyRPCProtocol(proxy), groups, new TestConfigurationService(), new NullLogService(), editors));
++		await groups.whenReady;
++		const tab = (editor: EditorInput) => host.tabGroups.activeTabGroup.tabs[group.editors.indexOf(editor)] as { readonly isDirty: boolean; readonly kkStudioDraft?: StudioDraftReference };
++		const check = (revision?: string) => {
++			const expected = revision ? { path, revision } : undefined;
++			assert.deepStrictEqual([tab(shared).kkStudioDraft, tab(diff).kkStudioDraft], [expected, expected]);
++			for (const other of [native, reverse, binary]) {
++				assert.strictEqual(tab(other).kkStudioDraft, undefined);
++			}
++		};
++		check(); // Open tabs without an associated model cannot prove anything.
++		const models = instantiation.get(ITextFileService).files;
++		const nativeModel = disposables.add(await models.resolve(nativeResource));
++		assert(nativeModel.isResolved());
++		nativeModel.textEditorModel.pushEditOperations(null, [{ range: new Range(1, 1, 1, 1), text: 'n' }], () => null);
++		assert(tab(native).isDirty && tab(reverse).isDirty);
++		check();
++
++		const model = disposables.add(await models.resolve(resource));
++		assert(model.isResolved() && model.sharedDocument);
++		const copy = model.sharedDocument;
++		const sharedTab = tab(shared);
++		check('1');
++		assert(Object.isFrozen(sharedTab) && Object.isFrozen(sharedTab.kkStudioDraft));
++		assert.strictEqual(shouldSynchronizeModel(model.textEditorModel), false);
++		const edit = () => model.textEditorModel.pushEditOperations(null, [{ range: new Range(1, 1, 1, 1), text: 'x' }], () => null);
++		edit();
++		assert(tab(shared).isDirty && tab(diff).isDirty);
++		check();
++		await editStarted.p;
++		check();
++		const acknowledged = Event.toPromise<void>(listener => host.tabGroups.onDidChangeTabs(() => {
++			if (tab(diff).kkStudioDraft?.revision === '2') {
++				listener();
++			}
++		}));
++		void acknowledge.complete();
++		await acknowledged;
++		check('2');
++		const beforePeer = updates;
++		const peer = (revision: string, text: string, dirty: boolean) => {
++			const baseRevision = document.revision;
++			document = { ...document, revision, text, dirty };
++			copy.receive({ op: 'change', baseRevision, document });
++		};
++		peer('3', 'peer body', true);
++		check('3');
++		copy.refresh(document);
++		assert.strictEqual(updates, beforePeer + 2); // One update per supported tab, none for an identical refresh.
++
++		edit();
++		peer('4', 'conflicting peer body', true);
++		assert(copy.conflictingDocument);
++		check();
++		await model.revert({ fromClose: true }); // Discard only the unconfirmed local change.
++		check('4');
++		rebuild.fire(group);
++		assert.strictEqual(tab(shared), sharedTab);
++		check('4');
++		groupModel.closeEditor(shared);
++		assert.strictEqual(sharedTab.kkStudioDraft, undefined);
++		peer('5', document.text, false);
++		assert.strictEqual(tab(diff).kkStudioDraft, undefined);
++		assert.strictEqual(tab(diff).isDirty, false);
++		groupModel.openEditor(shared, { pinned: true });
++		assert.notStrictEqual(tab(shared), sharedTab);
++		check();
++		peer('6', 'new confirmed body', true);
++		check('6');
++		model.dispose();
++		check();
++	});
+ });

@@ -83,9 +83,9 @@ describe("managed release", () => {
       .readFileSync(path.join(root, "patches/series"), "utf8")
       .split("\n")
       .filter((line) => line.length > 0)
-    assert.equal(series.length, 42)
+    assert.equal(series.length, 43)
     assert.equal(new Set(series).size, series.length)
-    assert.deepEqual(series.slice(-14), [
+    assert.deepEqual(series.slice(-15), [
       "csp-hashes.diff",
       "managed-runtime.diff",
       "managed-views.diff",
@@ -100,6 +100,7 @@ describe("managed release", () => {
       "studio-documents-editor.diff",
       "studio-documents-dirty-indicator.diff",
       "studio-managed-workspace-file.diff",
+      "studio-draft-tab-mirror.diff",
     ])
     const patch = fs.readFileSync(path.join(root, "patches/managed-views.diff"), "utf8")
     for (const file of [
@@ -324,7 +325,7 @@ describe("managed release", () => {
     assert.ok(editor.run!.includes("--reporter full-json-stream | tee"))
     for (const check of [
       "assert.ok(line,",
-      "assert.ok(stats.tests >= 1,",
+      "assert.ok(stats.tests >= 2,",
       "assert.equal(stats.passes, stats.tests)",
       "assert.equal(stats.failures, 0)",
       "assert.equal(stats.pending, 0)",
