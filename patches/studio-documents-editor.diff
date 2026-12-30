@@ -1,0 +1,1355 @@
+diff --git a/lib/vscode/src/vs/editor/common/model.ts b/lib/vscode/src/vs/editor/common/model.ts
+index 568aa3c7898..fcc35666b5f 100644
+--- a/lib/vscode/src/vs/editor/common/model.ts
++++ b/lib/vscode/src/vs/editor/common/model.ts
+@@ -639,7 +639,16 @@ export class TextModelResolvedOptions {
+ /**
+  * @internal
+  */
++/** Local history for a private editor buffer with an external document authority. */
++export interface ITextModelPrivateBuffer {
++	readonly canUndo: boolean;
++	readonly canRedo: boolean;
++	undo(): void;
++	redo(): void;
++}
++
+ export interface ITextModelCreationOptions {
++	readonly privateBuffer?: ITextModelPrivateBuffer;
+ 	tabSize: number;
+ 	indentSize: number | 'tabSize';
+ 	insertSpaces: boolean;
+@@ -726,6 +735,7 @@ export interface ITextModel {
+ 	 * @internal
+ 	 */
+ 	readonly isForSimpleWidget: boolean;
++	readonly isPrivateBuffer?: boolean;
+ 
+ 	/**
+ 	 * Method to register a view model on a model
+@@ -1628,6 +1638,6 @@ export interface IInternalModelContentChange extends IModelContentChange {
+  */
+ export function shouldSynchronizeModel(model: ITextModel): boolean {
+ 	return (
+-		!model.isTooLargeForSyncing() && !model.isForSimpleWidget
++		!model.isTooLargeForSyncing() && !model.isForSimpleWidget && !model.isPrivateBuffer
+ 	);
+ }
+diff --git a/lib/vscode/src/vs/editor/common/model/editStack.ts b/lib/vscode/src/vs/editor/common/model/editStack.ts
+index 078fac10a27..a64913a616e 100644
+--- a/lib/vscode/src/vs/editor/common/model/editStack.ts
++++ b/lib/vscode/src/vs/editor/common/model/editStack.ts
+@@ -425,10 +425,13 @@ export class EditStack {
+ 		editStackElement.append(this._model, [], getModelEOL(this._model), this._model.getAlternativeVersionId(), null);
+ 	}
+ 
+-	public pushEditOperation(beforeCursorState: Selection[] | null, editOperations: ISingleEditOperation[], cursorStateComputer: ICursorStateComputer | null, group?: UndoRedoGroup, reason: TextModelEditSource = EditSources.unknown({ name: 'pushEditOperation' })): Selection[] | null {
+-		const editStackElement = this._getOrCreateEditStackElement(beforeCursorState, group);
++	public pushEditOperation(beforeCursorState: Selection[] | null, editOperations: ISingleEditOperation[], cursorStateComputer: ICursorStateComputer | null, group?: UndoRedoGroup, reason: TextModelEditSource = EditSources.unknown({ name: 'pushEditOperation' }), recordHistory = true): Selection[] | null {
++		const editStackElement = recordHistory ? this._getOrCreateEditStackElement(beforeCursorState, group) : undefined;
+ 		const inverseEditOperations = this._model.applyEdits(editOperations, true, reason);
+ 		const afterCursorState = EditStack._computeCursorState(cursorStateComputer, inverseEditOperations);
++		if (!editStackElement) {
++			return afterCursorState;
++		}
+ 		const textChanges = inverseEditOperations.map((op, index) => ({ index: index, textChange: op.textChange }));
+ 		textChanges.sort((a, b) => {
+ 			if (a.textChange.oldPosition === b.textChange.oldPosition) {
+diff --git a/lib/vscode/src/vs/editor/common/model/textModel.ts b/lib/vscode/src/vs/editor/common/model/textModel.ts
+index 8f649386ba0..1e13ae86f6d 100644
+--- a/lib/vscode/src/vs/editor/common/model/textModel.ts
++++ b/lib/vscode/src/vs/editor/common/model/textModel.ts
+@@ -249,6 +249,8 @@ export class TextModel extends Disposable implements model.ITextModel, IDecorati
+ 
+ 	public readonly id: string;
+ 	public readonly isForSimpleWidget: boolean;
++	private readonly _privateBuffer: model.ITextModelPrivateBuffer | undefined;
++	public get isPrivateBuffer(): boolean { return !!this._privateBuffer; }
+ 	private readonly _associatedResource: URI;
+ 	private _attachedEditorCount: number;
+ 	private _buffer: model.ITextBuffer;
+@@ -318,6 +320,7 @@ export class TextModel extends Disposable implements model.ITextModel, IDecorati
+ 		MODEL_ID++;
+ 		this.id = '$model' + MODEL_ID;
+ 		this.isForSimpleWidget = creationOptions.isForSimpleWidget;
++		this._privateBuffer = creationOptions.privateBuffer;
+ 		if (typeof associatedResource === 'undefined' || associatedResource === null) {
+ 			this._associatedResource = URI.parse('inmemory://model/' + MODEL_ID);
+ 		} else {
+@@ -1279,6 +1282,10 @@ export class TextModel extends Disposable implements model.ITextModel, IDecorati
+ 		if (currentEOL === eol) {
+ 			return;
+ 		}
++		if (this._privateBuffer) {
++			this.setEOL(eol);
++			return;
++		}
+ 		try {
+ 			this._onDidChangeDecorations.beginDeferredEmit();
+ 			this._eventEmitter.beginDeferredEmit();
+@@ -1432,10 +1439,10 @@ export class TextModel extends Disposable implements model.ITextModel, IDecorati
+ 
+ 			this._trimAutoWhitespaceLines = null;
+ 		}
+-		if (this._initialUndoRedoSnapshot === null) {
++		if (!this._privateBuffer && this._initialUndoRedoSnapshot === null) {
+ 			this._initialUndoRedoSnapshot = this._undoRedoService.createSnapshot(this.uri);
+ 		}
+-		return this._commandManager.pushEditOperation(beforeCursorState, editOperations, cursorStateComputer, group, reason);
++		return this._commandManager.pushEditOperation(beforeCursorState, editOperations, cursorStateComputer, group, reason, !this._privateBuffer);
+ 	}
+ 
+ 	_applyUndo(changes: TextChange[], eol: model.EndOfLineSequence, resultingAlternativeVersionId: number, resultingSelection: Selection[] | null): void {
+@@ -1602,19 +1609,19 @@ export class TextModel extends Disposable implements model.ITextModel, IDecorati
+ 	}
+ 
+ 	public undo(): void | Promise<void> {
+-		return this._undoRedoService.undo(this.uri);
++		return this._privateBuffer ? this._privateBuffer.undo() : this._undoRedoService.undo(this.uri);
+ 	}
+ 
+ 	public canUndo(): boolean {
+-		return this._undoRedoService.canUndo(this.uri);
++		return this._privateBuffer?.canUndo ?? this._undoRedoService.canUndo(this.uri);
+ 	}
+ 
+ 	public redo(): void | Promise<void> {
+-		return this._undoRedoService.redo(this.uri);
++		return this._privateBuffer ? this._privateBuffer.redo() : this._undoRedoService.redo(this.uri);
+ 	}
+ 
+ 	public canRedo(): boolean {
+-		return this._undoRedoService.canRedo(this.uri);
++		return this._privateBuffer?.canRedo ?? this._undoRedoService.canRedo(this.uri);
+ 	}
+ 
+ 	//#endregion
+diff --git a/lib/vscode/src/vs/editor/common/services/model.ts b/lib/vscode/src/vs/editor/common/services/model.ts
+index 10372165683..a98d577f064 100644
+--- a/lib/vscode/src/vs/editor/common/services/model.ts
++++ b/lib/vscode/src/vs/editor/common/services/model.ts
+@@ -18,7 +18,7 @@ export type DocumentTokensProvider = DocumentSemanticTokensProvider | DocumentRa
+ export interface IModelService {
+ 	readonly _serviceBrand: undefined;
+ 
+-	createModel(value: string | ITextBufferFactory, languageSelection: ILanguageSelection | null, resource?: URI, isForSimpleWidget?: boolean): ITextModel;
++	createModel(value: string | ITextBufferFactory, languageSelection: ILanguageSelection | null, resource?: URI, isForSimpleWidget?: boolean, privateBuffer?: import('../model.js').ITextModelPrivateBuffer): ITextModel;
+ 
+ 	updateModel(model: ITextModel, value: string | ITextBufferFactory, reason?: TextModelEditSource): void;
+ 
+diff --git a/lib/vscode/src/vs/editor/common/services/modelService.ts b/lib/vscode/src/vs/editor/common/services/modelService.ts
+index 88e379ede37..6fd09337816 100644
+--- a/lib/vscode/src/vs/editor/common/services/modelService.ts
++++ b/lib/vscode/src/vs/editor/common/services/modelService.ts
+@@ -19,7 +19,7 @@ import { EDITOR_MODEL_DEFAULTS } from '../core/misc/textModelDefaults.js';
+ import { Range } from '../core/range.js';
+ import { ILanguageSelection } from '../languages/language.js';
+ import { PLAINTEXT_LANGUAGE_ID } from '../languages/modesRegistry.js';
+-import { DefaultEndOfLine, EndOfLinePreference, EndOfLineSequence, ITextBuffer, ITextBufferFactory, ITextModel, ITextModelCreationOptions } from '../model.js';
++import { DefaultEndOfLine, EndOfLinePreference, EndOfLineSequence, ITextBuffer, ITextBufferFactory, ITextModel, ITextModelCreationOptions, ITextModelPrivateBuffer } from '../model.js';
+ import { isEditStackElement } from '../model/editStack.js';
+ import { TextModel, createTextBuffer } from '../model/textModel.js';
+ import { EditSources, TextModelEditSource } from '../textModelEditSource.js';
+@@ -304,9 +304,16 @@ export class ModelService extends Disposable implements IModelService {
+ 		}
+ 	}
+ 
+-	private _createModelData(value: string | ITextBufferFactory, languageIdOrSelection: string | ILanguageSelection, resource: URI | undefined, isForSimpleWidget: boolean): ModelData {
++	private _createModelData(value: string | ITextBufferFactory, languageIdOrSelection: string | ILanguageSelection, resource: URI | undefined, isForSimpleWidget: boolean, privateBuffer?: ITextModelPrivateBuffer): ModelData {
+ 		// create & save the model
+-		const options = this.getCreationOptions(languageIdOrSelection, resource, isForSimpleWidget);
++		let options = this.getCreationOptions(languageIdOrSelection, resource, isForSimpleWidget);
++		if (privateBuffer) {
++			options = { ...options, privateBuffer };
++			if (resource) {
++				this._removeDisposedModel(resource);
++				this._undoRedoService.removeElements(resource);
++			}
++		}
+ 		const model: TextModel = this._instantiationService.createInstance(TextModel,
+ 			value,
+ 			languageIdOrSelection,
+@@ -437,13 +444,13 @@ export class ModelService extends Disposable implements IModelService {
+ 		return [EditOperation.replaceMove(oldRange, textBuffer.getValueInRange(newRange, EndOfLinePreference.TextDefined))];
+ 	}
+ 
+-	public createModel(value: string | ITextBufferFactory, languageSelection: ILanguageSelection | null, resource?: URI, isForSimpleWidget: boolean = false): ITextModel {
++	public createModel(value: string | ITextBufferFactory, languageSelection: ILanguageSelection | null, resource?: URI, isForSimpleWidget: boolean = false, privateBuffer?: ITextModelPrivateBuffer): ITextModel {
+ 		let modelData: ModelData;
+ 
+ 		if (languageSelection) {
+-			modelData = this._createModelData(value, languageSelection, resource, isForSimpleWidget);
++			modelData = this._createModelData(value, languageSelection, resource, isForSimpleWidget, privateBuffer);
+ 		} else {
+-			modelData = this._createModelData(value, PLAINTEXT_LANGUAGE_ID, resource, isForSimpleWidget);
++			modelData = this._createModelData(value, PLAINTEXT_LANGUAGE_ID, resource, isForSimpleWidget, privateBuffer);
+ 		}
+ 
+ 		this._onModelAdded.fire(modelData.model);
+diff --git a/lib/vscode/src/vs/workbench/browser/parts/editor/editorAutoSave.ts b/lib/vscode/src/vs/workbench/browser/parts/editor/editorAutoSave.ts
+index a7698154133..584913f16eb 100644
+--- a/lib/vscode/src/vs/workbench/browser/parts/editor/editorAutoSave.ts
++++ b/lib/vscode/src/vs/workbench/browser/parts/editor/editorAutoSave.ts
+@@ -194,7 +194,7 @@ export class EditorAutoSave extends Disposable implements IWorkbenchContribution
+ 
+ 	private saveAllDirtyAutoSaveables(reason: SaveReason): void {
+ 		for (const workingCopy of this.workingCopyService.dirtyWorkingCopies) {
+-			if (workingCopy.capabilities & WorkingCopyCapabilities.Untitled) {
++			if ((workingCopy.capabilities & WorkingCopyCapabilities.Untitled) || workingCopy.canAutoSave === false) {
+ 				continue; // we never auto save untitled working copies
+ 			}
+ 
+@@ -235,7 +235,7 @@ export class EditorAutoSave extends Disposable implements IWorkbenchContribution
+ 	}
+ 
+ 	private scheduleAutoSave(workingCopy: IWorkingCopy): void {
+-		if (workingCopy.capabilities & WorkingCopyCapabilities.Untitled) {
++		if ((workingCopy.capabilities & WorkingCopyCapabilities.Untitled) || workingCopy.canAutoSave === false) {
+ 			return; // we never auto save untitled working copies
+ 		}
+ 
+@@ -256,7 +256,7 @@ export class EditorAutoSave extends Disposable implements IWorkbenchContribution
+ 			this.discardAutoSave(workingCopy);
+ 
+ 			// Save if dirty and unless prevented by other conditions such as error markers
+-			if (workingCopy.isDirty()) {
++			if (workingCopy.isDirty() && workingCopy.canAutoSave !== false) {
+ 				const reason = SaveReason.AUTO;
+ 				const autoSaveMode = this.filesConfigurationService.getAutoSaveMode(workingCopy.resource, reason);
+ 				if (autoSaveMode.mode !== AutoSaveMode.OFF) {
+diff --git a/lib/vscode/src/vs/workbench/browser/parts/editor/editorGroupView.ts b/lib/vscode/src/vs/workbench/browser/parts/editor/editorGroupView.ts
+index f3ff5dddf27..11141d7c166 100644
+--- a/lib/vscode/src/vs/workbench/browser/parts/editor/editorGroupView.ts
++++ b/lib/vscode/src/vs/workbench/browser/parts/editor/editorGroupView.ts
+@@ -1891,7 +1891,7 @@ export class EditorGroupView extends Themable implements IEditorGroupView {
+ 		let confirmation = ConfirmResult.CANCEL;
+ 		let saveReason = SaveReason.EXPLICIT;
+ 		let autoSave = false;
+-		if (!editor.hasCapability(EditorInputCapabilities.Untitled) && !options?.skipAutoSave && !editor.closeHandler) {
++		if (!editor.hasCapability(EditorInputCapabilities.Untitled) && !editor.hasCapability(EditorInputCapabilities.ExternalDraft) && !options?.skipAutoSave && !editor.closeHandler) {
+ 
+ 			// Auto-save on focus change: save, because a dialog would steal focus
+ 			// (see https://github.com/microsoft/vscode/issues/108752)
+@@ -1969,15 +1969,15 @@ export class EditorGroupView extends Themable implements IEditorGroupView {
+ 					return this.doHandleCloseConfirmation(editor, { skipAutoSave: true });
+ 				}
+ 
+-				return editor.isDirty(); // veto if still dirty
++				return editor.hasCapability(EditorInputCapabilities.ExternalDraft) ? editor.isModified() : editor.isDirty();
+ 			}
+ 			case ConfirmResult.DONT_SAVE:
+ 				try {
+ 
+ 					// first try a normal revert where the contents of the editor are restored
+-					await editor.revert(this.id);
++					await editor.revert(this.id, { fromClose: true });
+ 
+-					return editor.isDirty(); // veto if still dirty
++					return editor.hasCapability(EditorInputCapabilities.ExternalDraft) ? editor.isModified() : editor.isDirty();
+ 				} catch (error) {
+ 					this.logService.error(error);
+ 
+@@ -1988,7 +1988,7 @@ export class EditorGroupView extends Themable implements IEditorGroupView {
+ 
+ 					await editor.revert(this.id, { soft: true });
+ 
+-					return editor.isDirty(); // veto if still dirty
++					return editor.hasCapability(EditorInputCapabilities.ExternalDraft) ? editor.isModified() : editor.isDirty();
+ 				}
+ 			case ConfirmResult.CANCEL:
+ 				return true; // veto
+@@ -2004,7 +2004,7 @@ export class EditorGroupView extends Themable implements IEditorGroupView {
+ 			}
+ 		}
+ 
+-		return editor.isDirty() && !editor.isSaving(); // editor must be dirty and not saving
++		return editor.hasCapability(EditorInputCapabilities.ExternalDraft) ? editor.isModified() : editor.isDirty() && !editor.isSaving();
+ 	}
+ 
+ 	//#endregion
+diff --git a/lib/vscode/src/vs/workbench/common/editor.ts b/lib/vscode/src/vs/workbench/common/editor.ts
+index 715773ec5a0..496167f33e7 100644
+--- a/lib/vscode/src/vs/workbench/common/editor.ts
++++ b/lib/vscode/src/vs/workbench/common/editor.ts
+@@ -824,6 +824,9 @@ export interface IRevertOptions {
+ 	 * closed and where we do not require to load the contents.
+ 	 */
+ 	readonly soft?: boolean;
++
++	/** The user chose not to save while closing the editor. */
++	readonly fromClose?: boolean;
+ }
+ 
+ export interface IMoveResult {
+@@ -919,6 +922,7 @@ export const enum EditorInputCapabilities {
+ 	 */
+ 	CannotClose = 1 << 13,
+ 
++
+ 	/**
+ 	 * Signals that the editor renders its own title, as its pane does
+ 	 * (`IEditorPane.providesTitle`), such as a view shown as an editor.
+@@ -933,7 +937,10 @@ export const enum EditorInputCapabilities {
+ 	 * (e.g. a text-based custom editor) rather than owning a separate
+ 	 * document model.
+ 	 */
+-	UsesTextModel = 1 << 15
++	UsesTextModel = 1 << 15,
++
++	/** Closing does not discard the shared draft; only unconfirmed local changes require a decision. */
++	ExternalDraft = 1 << 16
+ }
+ 
+ export type IUntypedEditorInput = IResourceEditorInput | ITextResourceEditorInput | IUntitledTextResourceEditorInput | IResourceDiffEditorInput | IResourceMultiDiffEditorInput | IResourceSideBySideEditorInput | IResourceMergeEditorInput;
+diff --git a/lib/vscode/src/vs/workbench/common/editor/textEditorModel.ts b/lib/vscode/src/vs/workbench/common/editor/textEditorModel.ts
+index 27237cd8e81..447a4e36a9d 100644
+--- a/lib/vscode/src/vs/workbench/common/editor/textEditorModel.ts
++++ b/lib/vscode/src/vs/workbench/common/editor/textEditorModel.ts
+@@ -3,7 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
+-import { ITextModel, ITextBufferFactory, ITextSnapshot, ModelConstants } from '../../../editor/common/model.js';
++import { ITextModel, ITextModelPrivateBuffer, ITextBufferFactory, ITextSnapshot, ModelConstants } from '../../../editor/common/model.js';
+ import { EditorModel } from './editorModel.js';
+ import { ILanguageSupport } from '../../services/textfile/common/textfiles.js';
+ import { URI } from '../../../base/common/uri.js';
+@@ -159,17 +159,17 @@ export class BaseTextEditorModel extends EditorModel implements ITextEditorModel
+ 	 * Creates the text editor model with the provided value, optional preferred language
+ 	 * (can be comma separated for multiple values) and optional resource URL.
+ 	 */
+-	protected createTextEditorModel(value: ITextBufferFactory, resource: URI | undefined, preferredLanguageId?: string): ITextModel {
++	protected createTextEditorModel(value: ITextBufferFactory, resource: URI | undefined, preferredLanguageId?: string, privateBuffer?: ITextModelPrivateBuffer): ITextModel {
+ 		const firstLineText = this.getFirstLineText(value);
+ 		const languageSelection = this.getOrCreateLanguage(resource, this.languageService, preferredLanguageId, firstLineText);
+ 
+-		return this.doCreateTextEditorModel(value, languageSelection, resource);
++		return this.doCreateTextEditorModel(value, languageSelection, resource, privateBuffer);
+ 	}
+ 
+-	private doCreateTextEditorModel(value: ITextBufferFactory, languageSelection: ILanguageSelection, resource: URI | undefined): ITextModel {
++	private doCreateTextEditorModel(value: ITextBufferFactory, languageSelection: ILanguageSelection, resource: URI | undefined, privateBuffer?: ITextModelPrivateBuffer): ITextModel {
+ 		let model = resource && this.modelService.getModel(resource);
+ 		if (!model) {
+-			model = this.modelService.createModel(value, languageSelection, resource);
++			model = this.modelService.createModel(value, languageSelection, resource, false, privateBuffer);
+ 			this.createdEditorModel = true;
+ 
+ 			// Make sure we clean up when this model gets disposed
+diff --git a/lib/vscode/src/vs/workbench/contrib/files/browser/editors/fileEditorInput.ts b/lib/vscode/src/vs/workbench/contrib/files/browser/editors/fileEditorInput.ts
+index d7157206c93..2e31a2ec3d8 100644
+--- a/lib/vscode/src/vs/workbench/contrib/files/browser/editors/fileEditorInput.ts
++++ b/lib/vscode/src/vs/workbench/contrib/files/browser/editors/fileEditorInput.ts
+@@ -50,6 +50,9 @@ export class FileEditorInput extends AbstractTextResourceEditorInput implements
+ 		let capabilities = EditorInputCapabilities.CanSplitInGroup;
+ 
+ 		if (this.model) {
++			if (this.model.sharedDocument) {
++				capabilities |= EditorInputCapabilities.ExternalDraft;
++			}
+ 			if (this.model.isReadonly()) {
+ 				capabilities |= EditorInputCapabilities.Readonly;
+ 			}
+@@ -310,6 +313,10 @@ export class FileEditorInput extends AbstractTextResourceEditorInput implements
+ 		return !!(this.model?.isDirty());
+ 	}
+ 
++	override isModified(): boolean {
++		return this.model?.isModified() ?? super.isModified();
++	}
++
+ 	override isSaving(): boolean {
+ 		if (this.model?.hasState(TextFileEditorModelState.SAVED) || this.model?.hasState(TextFileEditorModelState.CONFLICT) || this.model?.hasState(TextFileEditorModelState.ERROR)) {
+ 			return false; // require the model to be dirty and not in conflict or error state
+@@ -434,7 +441,7 @@ export class FileEditorInput extends AbstractTextResourceEditorInput implements
+ 			untypedInput.languageId = this.getLanguageId();
+ 			untypedInput.contents = (() => {
+ 				const model = this.textFileService.files.get(this.resource);
+-				if (model?.isDirty() && !model.textEditorModel.isTooLargeForHeapOperation()) {
++				if (model?.isDirty() && !model.sharedDocument && !model.textEditorModel.isTooLargeForHeapOperation()) {
+ 					return model.textEditorModel.getValue(); // only if dirty and not too large
+ 				}
+ 
+diff --git a/lib/vscode/src/vs/workbench/contrib/files/browser/studioDocumentsActions.ts b/lib/vscode/src/vs/workbench/contrib/files/browser/studioDocumentsActions.ts
+new file mode 100644
+index 00000000000..b194bdfaf32
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/files/browser/studioDocumentsActions.ts
+@@ -0,0 +1,137 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { basename, dirname } from '../../../../base/common/resources.js';
++import { generateUuid } from '../../../../base/common/uuid.js';
++import { IModelService } from '../../../../editor/common/services/model.js';
++import { ITextModelService } from '../../../../editor/common/services/resolverService.js';
++import { localize, localize2 } from '../../../../nls.js';
++import { Categories } from '../../../../platform/action/common/actionCommonCategories.js';
++import { Action2, MenuId, registerAction2 } from '../../../../platform/actions/common/actions.js';
++import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
++import { ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
++import { ILabelService } from '../../../../platform/label/common/label.js';
++import { INotificationService } from '../../../../platform/notification/common/notification.js';
++import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
++import { IsStudioManagedContext } from '../../../common/contextkeys.js';
++import { EditorResourceAccessor, SideBySideEditor } from '../../../common/editor.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IStudioDocumentsService } from '../../../services/textfile/common/studioDocumentsService.js';
++import { ITextFileService } from '../../../services/textfile/common/textfiles.js';
++
++registerAction2(class extends Action2 {
++	constructor() {
++		super({
++			id: 'kk-studio.openUnsavedSharedDocument',
++			title: localize2('studioDocuments.openUnsaved', "Open Unsaved Shared Document"),
++			category: Categories.File,
++			precondition: IsStudioManagedContext,
++			menu: { id: MenuId.MenubarFileMenu, group: '2_open', order: 8, when: IsStudioManagedContext },
++			f1: true,
++		});
++	}
++
++	override async run(accessor: ServicesAccessor): Promise<void> {
++		const documents = accessor.get(IStudioDocumentsService);
++		const editorService = accessor.get(IEditorService);
++		const notificationService = accessor.get(INotificationService);
++		const quickInput = accessor.get(IQuickInputService);
++		const labels = accessor.get(ILabelService);
++		const paths = await documents.list();
++		if (!paths) {
++			notificationService.warn(localize('studioDocuments.listError', "The shared drafts are not available."));
++			return;
++		}
++		if (!paths.length) {
++			notificationService.info(localize('studioDocuments.empty', "No unsaved shared documents."));
++			return;
++		}
++		const selected = await quickInput.pick(paths.map(resource => ({ resource, label: basename(resource), description: labels.getUriLabel(dirname(resource)) })), {
++			placeHolder: localize('studioDocuments.select', "Select a shared draft"), matchOnDescription: true,
++		});
++		if (selected) {
++			await editorService.openEditor({ resource: selected.resource, options: { pinned: true } });
++		}
++	}
++});
++
++function activeSharedDocument(accessor: ServicesAccessor) {
++	const editor = accessor.get(IEditorService).activeEditor;
++	const resource = EditorResourceAccessor.getCanonicalUri(editor, { supportSideBySide: SideBySideEditor.PRIMARY });
++	const model = resource && accessor.get(ITextFileService).files.get(resource);
++	return model?.sharedDocument ? { resource: model.resource, copy: model.sharedDocument, model } : undefined;
++}
++
++registerAction2(class extends Action2 {
++	constructor() {
++		super({ id: 'kk-studio.compareSharedDocument', title: localize2('studioDocuments.compare', "Compare Shared Document"), category: Categories.File, precondition: IsStudioManagedContext, f1: true });
++	}
++
++	override async run(accessor: ServicesAccessor): Promise<void> {
++		const active = activeSharedDocument(accessor);
++		const editor = accessor.get(IEditorService);
++		const resolver = accessor.get(ITextModelService);
++		const models = accessor.get(IModelService);
++		const notifications = accessor.get(INotificationService);
++		if (!active) {
++			return;
++		}
++		const shared = active.copy.conflictingDocument;
++		const text = shared?.text ?? (await active.copy.readDisk())?.text;
++		if (text === undefined) {
++			notifications.warn(localize('studioDocuments.compareUnavailable', "The version to compare is not available."));
++			return;
++		}
++		const scheme = `studio-document-${generateUuid()}`;
++		const snapshot = active.resource.with({ scheme, authority: '', query: '', fragment: '' });
++		const registration = resolver.registerTextModelContentProvider(scheme, {
++			provideTextContent: async resource => resource.toString() === snapshot.toString()
++				? models.createModel(text, null, resource, false, { canUndo: false, canRedo: false, undo() { }, redo() { } }) : null,
++		});
++		try {
++			await editor.openEditor({
++				original: { resource: snapshot }, modified: { resource: active.resource },
++				label: shared ? localize('studioDocuments.sharedDiff', "Shared Version ↔ Your Editor") : localize('studioDocuments.diskDiff', "Disk Version ↔ Shared Draft"),
++				options: { pinned: true },
++			});
++		} finally {
++			registration.dispose();
++		}
++	}
++});
++
++registerAction2(class extends Action2 {
++	constructor() {
++		super({ id: 'kk-studio.useSharedDocumentVersion', title: localize2('studioDocuments.useShared', "Use Shared Document Version"), category: Categories.File, precondition: IsStudioManagedContext, f1: true });
++	}
++
++	override async run(accessor: ServicesAccessor): Promise<void> {
++		const active = activeSharedDocument(accessor);
++		const dialog = accessor.get(IDialogService);
++		const notifications = accessor.get(INotificationService);
++		const conflicting = active?.copy.conflictingDocument;
++		if (!active || !conflicting) {
++			return;
++		}
++		const text = active.copy.text;
++		const { confirmed } = await dialog.confirm({
++			message: localize('studioDocuments.useSharedConfirm', "Replace your unconfirmed edits with the shared version?"),
++			primaryButton: localize('studioDocuments.useSharedButton', "Use Shared Version"),
++		});
++		if (confirmed && !active.copy.acceptShared(conflicting, text)) {
++			notifications.warn(localize('studioDocuments.useSharedChanged', "The document changed. Compare the versions before trying again."));
++		}
++	}
++});
++
++registerAction2(class extends Action2 {
++	constructor() {
++		super({ id: 'kk-studio.retrySharedDocument', title: localize2('studioDocuments.retry', "Retry Shared Document Sync"), category: Categories.File, precondition: IsStudioManagedContext, f1: true });
++	}
++
++	override async run(accessor: ServicesAccessor): Promise<void> {
++		await activeSharedDocument(accessor)?.copy.retry();
++	}
++});
+\ No newline at end of file
+diff --git a/lib/vscode/src/vs/workbench/services/textfile/browser/textFileService.ts b/lib/vscode/src/vs/workbench/services/textfile/browser/textFileService.ts
+index 1d49a82bcf6..c1fb8bd8d9f 100644
+--- a/lib/vscode/src/vs/workbench/services/textfile/browser/textFileService.ts
++++ b/lib/vscode/src/vs/workbench/services/textfile/browser/textFileService.ts
+@@ -410,6 +410,10 @@ export abstract class AbstractTextFileService extends Disposable implements ITex
+ 			return this.save(source, { ...options, force: true  /* force to save, even if not dirty (https://github.com/microsoft/vscode/issues/99619) */ });
+ 		}
+ 
++		if (this.files.get(source)?.sharedDocument) {
++			throw new Error(localize('studioDocuments.saveAs', "Save the shared document before copying its disk file. Save As is not available for shared drafts."));
++		}
++
+ 		// If the target is different but of same identity, we
+ 		// move the source to the target, knowing that the
+ 		// underlying file system cannot have both and then save.
+diff --git a/lib/vscode/src/vs/workbench/services/textfile/common/studioDocumentProjection.ts b/lib/vscode/src/vs/workbench/services/textfile/common/studioDocumentProjection.ts
+new file mode 100644
+index 00000000000..112a2340bef
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/services/textfile/common/studioDocumentProjection.ts
+@@ -0,0 +1,38 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { StringEdit, StringReplacement } from '../../../../editor/common/core/edits/stringEdit.js';
++import { OffsetRange } from '../../../../editor/common/core/ranges/offsetRange.js';
++import { studioDocumentDiff } from './studioDocumentReplica.js';
++
++export function normalizeStudioDocumentEOL(text: string, eol: string): string {
++	return text.replace(/\r\n|\r|\n/g, () => eol);
++}
++
++/** Translates an edit from a uniform-EOL view of the document into its original UTF-16 coordinates. */
++export function projectStudioDocumentEdit(raw: string, eol: string, edit: StringEdit): StringEdit {
++	if (edit.isEmpty()) {
++		return edit;
++	}
++	const breaks = raw.matchAll(/\r\n|\r|\n/g);
++	let nextBreak = breaks.next();
++	let delta = 0;
++	function toRaw(offset: number): number {
++		while (!nextBreak.done && nextBreak.value.index + eol.length - delta <= offset) {
++			delta += nextBreak.value[0].length - eol.length;
++			nextBreak = breaks.next();
++		}
++		return offset + delta;
++	}
++	return StringEdit.create(edit.replacements.map(replacement => new StringReplacement(new OffsetRange(
++		toRaw(replacement.replaceRange.start), toRaw(replacement.replaceRange.endExclusive)
++	), replacement.newText)));
++}
++
++/** Diff in LF coordinates so no edit range can cut a CRLF in the receiving editor. */
++export function studioDocumentEditorEdit(before: string, after: string, eol: string): StringEdit {
++	const edit = studioDocumentDiff(normalizeStudioDocumentEOL(before, '\n'), normalizeStudioDocumentEOL(after, '\n'));
++	return projectStudioDocumentEdit(before, '\n', edit.normalizeEOL(eol as '\n' | '\r\n'));
++}
+diff --git a/lib/vscode/src/vs/workbench/services/textfile/common/studioDocumentsSession.ts b/lib/vscode/src/vs/workbench/services/textfile/common/studioDocumentsSession.ts
+index dc781c9dcf3..099ed85735f 100644
+--- a/lib/vscode/src/vs/workbench/services/textfile/common/studioDocumentsSession.ts
++++ b/lib/vscode/src/vs/workbench/services/textfile/common/studioDocumentsSession.ts
+@@ -16,6 +16,8 @@ export type StudioDocumentOpen = { readonly copy: IReference<StudioDocumentCopy>
+ 
+ type Request = (operation: StudioDocumentsOperation) => Promise<StudioDocumentsReply>;
+ 
++type RevertTarget = { readonly text: string; readonly digest: string; readonly revision: string; readonly localVersion: number };
++
+ /** Owns the open subscriptions of one management IPC connection. The Daemon canonicalizes paths. */
+ export class StudioDocumentsSession extends Disposable {
+ 	private readonly copies = new Map<string, { copy: StudioDocumentCopy; references: number }>();
+@@ -123,7 +125,7 @@ export class StudioDocumentsSession extends Disposable {
+ export class StudioDocumentCopy extends Disposable {
+ 	private readonly replica: StudioDocumentReplica;
+ 	private readonly mutations = new Sequencer();
+-	private readonly update = this._register(new Emitter<{ edit: StringEdit; source?: object }>());
++	private readonly update = this._register(new Emitter<{ edit: StringEdit; source?: object; local: boolean }>());
+ 	readonly onDidUpdate = this.update.event;
+ 	private readonly flush = this._register(new RunOnceScheduler(() => {
+ 		void this.mutations.queue(() => this.flushEdits());
+@@ -131,6 +133,8 @@ export class StudioDocumentCopy extends Disposable {
+ 	private connected = true;
+ 	private subscribed = true;
+ 	private localVersion = 0;
++	private localSavePending = false;
++	private _lastSavedRevision: string | undefined;
+ 	private disposed = false;
+ 	private _error: StudioDocumentsFailure | undefined;
+ 
+@@ -147,11 +151,43 @@ export class StudioDocumentCopy extends Disposable {
+ 	get error(): StudioDocumentsFailure | undefined { return this._error; }
+ 	get canUndo(): boolean { return this.replica.canUndo; }
+ 	get canRedo(): boolean { return this.replica.canRedo; }
++	get canAutoSave(): boolean { return this.localSavePending && !this.replica.blocked && !this.diskConflict; }
++	get lastSavedRevision(): string | undefined { return this._lastSavedRevision; }
++
++	readDisk(): Promise<RevertTarget | undefined> {
++		return this.mutations.queue(() => this.doReadDisk());
++	}
++
++	private async doReadDisk(): Promise<RevertTarget | undefined> {
++		if (!await this.ensureOpen()) {
++			return undefined;
++		}
++		const revision = (this.conflictingDocument ?? this.replica.document).revision;
++		const localVersion = this.localVersion;
++		const reply = await this.request({ op: 'disk', path: this.replica.document.path });
++		return reply.ok && reply.disk ? { ...reply.disk, revision, localVersion } : undefined;
++	}
++
++	acceptShared(document: StudioDocument, localText: string): boolean {
++		if (this.conflictingDocument !== document || this.text !== localText) {
++			return false;
++		}
++		const edit = studioDocumentDiff(this.text, document.text);
++		this.replica.reset(document);
++		this.localSavePending = false;
++		this._error = undefined;
++		this.publish(edit);
++		return true;
++	}
+ 
+ 	local(edit: StringEdit, source: object): void {
++		if (edit.isEmpty() || edit.isNeutralOn(this.text)) {
++			return;
++		}
+ 		this.localVersion++;
++		this.localSavePending = true;
+ 		this.replica.local(edit);
+-		this.update.fire({ edit, source });
++		this.update.fire({ edit, source, local: true });
+ 		this.flush.schedule();
+ 	}
+ 
+@@ -161,7 +197,8 @@ export class StudioDocumentCopy extends Disposable {
+ 	private applyHistory(edit: StringEdit | undefined): void {
+ 		if (edit) {
+ 			this.localVersion++;
+-			this.publish(edit);
++			this.localSavePending = true;
++			this.publish(edit, true);
+ 			this.flush.schedule();
+ 		}
+ 	}
+@@ -183,8 +220,15 @@ export class StudioDocumentCopy extends Disposable {
+ 		return wasSubscribed;
+ 	}
+ 
+-	reconnect(): Promise<void> {
++	retry(): Promise<void> {
++		return this.reconnect(true);
++	}
++
++	reconnect(force = false): Promise<void> {
+ 		return this.mutations.queue(async () => {
++			if (force) {
++				this.connected = false;
++			}
+ 			if (await this.ensureOpen()) {
+ 				await this.flushEdits();
+ 			}
+@@ -225,9 +269,9 @@ export class StudioDocumentCopy extends Disposable {
+ 		}
+ 	}
+ 
+-	save(): Promise<boolean> {
++	save(automatic = false): Promise<boolean> {
+ 		return this.mutations.queue(async () => {
+-			if (!await this.ensureOpen()) {
++			if ((automatic && !this.canAutoSave) || !await this.ensureOpen()) {
+ 				return false;
+ 			}
+ 			await this.flushEdits();
+@@ -241,18 +285,13 @@ export class StudioDocumentCopy extends Disposable {
+ 		});
+ 	}
+ 
+-	revert(): Promise<boolean> {
++	revert(target?: RevertTarget): Promise<boolean> {
+ 		return this.mutations.queue(async () => {
+-			if (!await this.ensureOpen()) {
+-				return false;
+-			}
+-			const revision = (this.conflictingDocument ?? this.replica.document).revision;
+-			const version = this.localVersion;
+-			const reply = await this.request({ op: 'disk', path: this.replica.document.path });
+-			if (!reply.ok || !reply.disk || this.disposed || version !== this.localVersion || revision !== (this.conflictingDocument ?? this.replica.document).revision) {
++			target ??= await this.doReadDisk();
++			if (!target || this.disposed || !this.connected || target.localVersion !== this.localVersion || target.revision !== (this.conflictingDocument ?? this.replica.document).revision) {
+ 				return false;
+ 			}
+-			return this.commit('revert', reply.disk.digest);
++			return this.commit('revert', target.digest);
+ 		});
+ 	}
+ 
+@@ -270,6 +309,12 @@ export class StudioDocumentCopy extends Disposable {
+ 			this.connected = false;
+ 		}
+ 		if (reply.document?.path === base.path) {
++			if (reply.ok && op === 'save') {
++				this._lastSavedRevision = reply.document.revision;
++			}
++			if (reply.ok && this.localVersion === version) {
++				this.localSavePending = false;
++			}
+ 			if (reply.ok && op === 'revert' && this.localVersion === version && (this.conflictingDocument ?? this.replica.document).revision === base.revision) {
+ 				const edit = studioDocumentDiff(before, reply.document.text);
+ 				this.replica.reset(reply.document);
+@@ -285,6 +330,22 @@ export class StudioDocumentCopy extends Disposable {
+ 		return reply.ok && !!reply.document && !this.dirty;
+ 	}
+ 
++	discardLocal(): Promise<void> {
++		this.flush.cancel();
++		const version = this.localVersion;
++		return this.mutations.queue(async () => {
++			if (this.disposed || this.localVersion !== version || !this.unconfirmed) {
++				return;
++			}
++			const document = this.conflictingDocument ?? this.replica.document;
++			const edit = studioDocumentDiff(this.text, document.text);
++			this.replica.reset(document);
++			this.localSavePending = false;
++			this._error = undefined;
++			this.publish(edit);
++		});
++	}
++
+ 	prepareClose(): Promise<boolean> {
+ 		return this.mutations.queue(async () => {
+ 			await this.flushEdits();
+@@ -292,9 +353,12 @@ export class StudioDocumentCopy extends Disposable {
+ 		});
+ 	}
+ 
+-	private publish(edit = StringEdit.empty): void {
++	private publish(edit = StringEdit.empty, local = false): void {
++		if (!this.dirty) {
++			this.localSavePending = false;
++		}
+ 		if (!this.disposed) {
+-			this.update.fire({ edit });
++			this.update.fire({ edit, local });
+ 		}
+ 	}
+ 
+diff --git a/lib/vscode/src/vs/workbench/services/textfile/common/textFileEditorModel.ts b/lib/vscode/src/vs/workbench/services/textfile/common/textFileEditorModel.ts
+index 44dca89d4b0..02bfd17abcf 100644
+--- a/lib/vscode/src/vs/workbench/services/textfile/common/textFileEditorModel.ts
++++ b/lib/vscode/src/vs/workbench/services/textfile/common/textFileEditorModel.ts
+@@ -25,7 +25,7 @@ import { IFilesConfigurationService } from '../../filesConfiguration/common/file
+ import { ILabelService } from '../../../../platform/label/common/label.js';
+ import { CancellationToken, CancellationTokenSource } from '../../../../base/common/cancellation.js';
+ import { UTF16be, UTF16le, UTF8, UTF8_with_bom } from './encoding.js';
+-import { createTextBufferFactoryFromStream } from '../../../../editor/common/model/textModel.js';
++import { createTextBufferFactory, createTextBufferFactoryFromStream } from '../../../../editor/common/model/textModel.js';
+ import { ILanguageDetectionService } from '../../languageDetection/common/languageDetectionWorkerService.js';
+ import { IPathService } from '../../path/common/pathService.js';
+ import { extUri } from '../../../../base/common/resources.js';
+@@ -37,10 +37,17 @@ import { IProgress, IProgressService, IProgressStep, ProgressLocation } from '..
+ import { isCancellationError } from '../../../../base/common/errors.js';
+ import { TextModelEditSource, EditSources } from '../../../../editor/common/textModelEditSource.js';
+ import { IEditorWorkerService } from '../../../../editor/common/services/editorWorker.js';
+-import { offsetEditToEditOperations } from '../../../../editor/common/model/textModelStringEdit.js';
++import { offsetEditFromContentChanges, offsetEditToEditOperations } from '../../../../editor/common/model/textModelStringEdit.js';
+ import { StringEdit } from '../../../../editor/common/core/edits/stringEdit.js';
+ import { stripUTF8BOM } from '../../../../base/common/strings.js';
+ import { IDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
++import { IModelContentChangedEvent } from '../../../../editor/common/textModelEvents.js';
++import { INotificationService } from '../../../../platform/notification/common/notification.js';
++import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
++import { IStudioDocumentsService } from './studioDocumentsService.js';
++import { StudioDocumentCopy } from './studioDocumentsSession.js';
++import { normalizeStudioDocumentEOL, projectStudioDocumentEdit, studioDocumentEditorEdit } from './studioDocumentProjection.js';
++import { studioDocumentDiff } from './studioDocumentReplica.js';
+ 
+ interface IBackupMetaData extends IWorkingCopyBackupMeta {
+ 	mtime: number;
+@@ -90,7 +97,18 @@ export class TextFileEditorModel extends BaseTextEditorModel implements ITextFil
+ 
+ 	readonly typeId = NO_TYPE_ID; // IMPORTANT: never change this to not break existing assumptions (e.g. backups)
+ 
+-	readonly capabilities = WorkingCopyCapabilities.None;
++	get capabilities(): WorkingCopyCapabilities {
++		return this.sharedDocument ? WorkingCopyCapabilities.ExternalDraft : WorkingCopyCapabilities.None;
++	}
++
++	private _sharedDocument: StudioDocumentCopy | undefined;
++	get sharedDocument(): StudioDocumentCopy | undefined { return this._sharedDocument; }
++
++	private readonly _onDidChangeSharedDocument = this._register(new Emitter<void>());
++	readonly onDidChangeSharedDocument = this._onDidChangeSharedDocument.event;
++	private applyingSharedUpdate = false;
++	private lastSharedWarning: string | undefined;
++	get canAutoSave(): boolean { return !this.sharedDocument || (!this.applyingSharedUpdate && this.sharedDocument.canAutoSave); }
+ 
+ 	readonly name: string;
+ 	private resourceHasExtension: boolean;
+@@ -137,6 +155,9 @@ export class TextFileEditorModel extends BaseTextEditorModel implements ITextFil
+ 		@IExtensionService private readonly extensionService: IExtensionService,
+ 		@IProgressService private readonly progressService: IProgressService,
+ 		@IEditorWorkerService private readonly editorWorkerService: IEditorWorkerService,
++		@IStudioDocumentsService private readonly studioDocumentsService: IStudioDocumentsService,
++		@INotificationService private readonly notificationService: INotificationService,
++		@IDialogService private readonly dialogService: IDialogService,
+ 	) {
+ 		super(modelService, languageService, languageDetectionService, accessibilityService);
+ 
+@@ -227,6 +248,9 @@ export class TextFileEditorModel extends BaseTextEditorModel implements ITextFil
+ 	//#region Backup
+ 
+ 	async backup(token: CancellationToken): Promise<IWorkingCopyBackup> {
++		if (this.sharedDocument) {
++			return {}; // The Daemon is authoritative; no private working-copy backup.
++		}
+ 
+ 		// Fill in metadata if we are resolved
+ 		let meta: IBackupMetaData | undefined = undefined;
+@@ -257,6 +281,33 @@ export class TextFileEditorModel extends BaseTextEditorModel implements ITextFil
+ 			return;
+ 		}
+ 
++		if (this.sharedDocument) {
++			if (options?.fromClose) {
++				await this.sharedDocument.discardLocal();
++				return;
++			}
++			if (!options?.soft && this.sharedDocument.dirty) {
++				const target = await this.sharedDocument.readDisk();
++				if (!target) {
++					this.notificationService.warn(localize('studioDocuments.diskUnavailable', "The disk version is not available. Your draft was kept."));
++					return;
++				}
++				const { confirmed } = await this.dialogService.confirm({
++					message: localize('studioDocuments.revertConfirm', "Replace the shared draft with the disk version?"),
++					detail: localize('studioDocuments.revertDetail', "This discards changes in the shared draft for everyone editing this file."),
++					primaryButton: localize('studioDocuments.revert', "Use Disk Version"),
++				});
++				if (confirmed && !this.isDisposed()) {
++					if (await this.sharedDocument.revert(target)) {
++						this._onDidRevert.fire();
++					} else {
++						this.notificationService.warn(localize('studioDocuments.revertChanged', "The file or draft changed. Review it before trying again."));
++					}
++				}
++			}
++			return;
++		}
++
+ 		// Unset flags
+ 		const wasDirty = this.dirty;
+ 		const undo = this.doSetDirty(false);
+@@ -319,6 +370,13 @@ export class TextFileEditorModel extends BaseTextEditorModel implements ITextFil
+ 	}
+ 
+ 	private async doResolve(options?: ITextFileResolveOptions): Promise<void> {
++		if (this.sharedDocument) {
++			this.applySharedContents(options?.contents);
++			return;
++		}
++		if (!this.isResolved() && await this.resolveSharedDocument(options)) {
++			return;
++		}
+ 
+ 		// First check if we have contents to use for the model
+ 		if (options?.contents) {
+@@ -338,6 +396,111 @@ export class TextFileEditorModel extends BaseTextEditorModel implements ITextFil
+ 		return this.resolveFromFile(options);
+ 	}
+ 
++	private async resolveSharedDocument(options?: ITextFileResolveOptions): Promise<boolean> {
++		const opened = await this.studioDocumentsService.open(this.resource);
++		if (!opened) {
++			return false;
++		}
++		if ('code' in opened) {
++			if (opened.code === 'UNSUPPORTED' || opened.code === 'LIMIT') {
++				this.notificationService.info(localize('studioDocuments.unsupported', "This file does not support shared editing. It is opened normally."));
++				return false;
++			}
++			throw new Error(localize('studioDocuments.openError', "Unable to open the shared document. Try again when the environment is connected."));
++		}
++
++		const reference = opened.copy;
++		let attached = false;
++		try {
++			// Read only disk metadata and the encoding marker. Draft contents always come from the Daemon.
++			let encoding = UTF8;
++			let stat: IFileStatWithMetadata;
++			try {
++				const header = await this.fileService.readFile(this.resource, { length: 3 });
++				const bytes = header.value.buffer;
++				if (bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) {
++					encoding = UTF8_with_bom;
++				}
++				stat = { ...header, isFile: true, isDirectory: false, isSymbolicLink: false, children: undefined };
++			} catch (error) {
++				if (!(error instanceof FileOperationError) || error.fileOperationResult !== FileOperationResult.FILE_NOT_FOUND) {
++					throw error;
++				}
++				stat = { resource: this.resource, name: this.name, etag: ETAG_DISABLED, mtime: 0, ctime: 0, size: 0, readonly: false, locked: false, executable: false, isFile: true, isDirectory: false, isSymbolicLink: false, children: undefined };
++			}
++			if (this.isDisposed()) {
++				return true;
++			}
++			// Do not install shared contents into a model previously exposed to extension hosts.
++			if (this.modelService.getModel(this.resource) || this.isResolved()) {
++				throw new Error(localize('studioDocuments.existingModel', "Close existing editors for this file before opening the shared document."));
++			}
++			this._sharedDocument = reference.object;
++			this._register(reference);
++			attached = true;
++			this.preferredEncoding = undefined;
++			this.resolveFromContent({ ...stat, encoding, value: createTextBufferFactory(reference.object.text) }, reference.object.dirty, options);
++			this._register(reference.object.onDidUpdate(update => this.updateSharedModel(update)));
++			this.updateSharedModel({ edit: StringEdit.empty, local: false });
++			this.applySharedContents(options?.contents);
++			return true;
++		} finally {
++			if (!attached) {
++				reference.dispose();
++			}
++		}
++	}
++
++	private applySharedContents(contents: ITextBufferFactory | undefined): void {
++		if (contents && this.textEditorModel) {
++			if (this.sharedDocument?.dirty) {
++				throw new Error(localize('studioDocuments.replaceBlocked', "The shared draft must be saved or resolved before replacing its contents."));
++			}
++			this.updateTextEditorModel(contents, this.preferredLanguageId);
++		}
++	}
++
++	private updateSharedModel({ edit, source, local }: { edit: StringEdit; source?: object; local: boolean }): void {
++		const copy = this.sharedDocument;
++		const model = this.textEditorModel;
++		if (!copy || !model || this.isDisposed()) {
++			return;
++		}
++		this.applyingSharedUpdate = !local;
++		try {
++			if (source !== this && !edit.isEmpty()) {
++				const before = model.getValue();
++				const eol = model.getEOL();
++				const after = normalizeStudioDocumentEOL(copy.text, eol);
++				// Prefer the proven change (important with repeated text and markers). Diff only when projecting mixed EOLs.
++				const exact = edit.replacements.every(({ replaceRange, newText }) =>
++					model.getOffsetAt(model.getPositionAt(replaceRange.start)) === replaceRange.start &&
++					model.getOffsetAt(model.getPositionAt(replaceRange.endExclusive)) === replaceRange.endExclusive &&
++					newText === normalizeStudioDocumentEOL(newText, eol)
++				) && edit.apply(before) === after;
++				const visible = exact ? edit : studioDocumentEditorEdit(before, after, eol);
++				this.ignoreDirtyOnModelContentChange = true;
++				try {
++					model.applyEdits(offsetEditToEditOperations(visible, model));
++				} finally {
++					this.ignoreDirtyOnModelContentChange = false;
++				}
++			}
++			this.setDirty(copy.dirty);
++			this.inConflictMode = !!copy.conflictingDocument || copy.diskConflict;
++			this._onDidChangeSharedDocument.fire();
++			const warning = this.inConflictMode ? 'conflict' : copy.error;
++			if (warning && warning !== this.lastSharedWarning) {
++				this.notificationService.warn(warning === 'conflict'
++					? localize('studioDocuments.conflict', "Shared document conflict. Use Compare Shared Document to review both versions.")
++					: localize('studioDocuments.syncError', "The shared document could not be synchronized. Your changes are still in this editor."));
++			}
++			this.lastSharedWarning = warning;
++		} finally {
++			this.applyingSharedUpdate = false;
++		}
++	}
++
+ 	retainResolvedContent(): IDisposable {
+ 		if (++this.resolvedContentRetainers === 1 && this.isResolved() && !this.dirty && !this.saveSequentializer.isRunning() && !this.textEditorModel.isTooLargeForSyncing()) {
+ 			this.lastResolvedContent = this.textEditorModel.getValue();
+@@ -350,7 +513,7 @@ export class TextFileEditorModel extends BaseTextEditorModel implements ITextFil
+ 	}
+ 
+ 	async reconcileExternalChanges(expectedContent: string, token: CancellationToken): Promise<TextFileReconcileResult> {
+-		if (!this.isResolved() || this.isDisposed() || this.isReadonly() || this.lastResolvedContent === undefined || this.textEditorModel.isTooLargeForSyncing()) {
++		if (this.sharedDocument || !this.isResolved() || this.isDisposed() || this.isReadonly() || this.lastResolvedContent === undefined || this.textEditorModel.isTooLargeForSyncing()) {
+ 			return TextFileReconcileResult.Unavailable;
+ 		}
+ 		const model = this.textEditorModel;
+@@ -657,7 +820,7 @@ export class TextFileEditorModel extends BaseTextEditorModel implements ITextFil
+ 		this.trace('doCreateTextModel()');
+ 
+ 		// Create model
+-		const textModel = this.createTextEditorModel(value, resource, this.preferredLanguageId);
++		const textModel = this.createTextEditorModel(value, resource, this.preferredLanguageId, this.sharedDocument);
+ 
+ 		// Model Listeners
+ 		this.installModelListeners(textModel);
+@@ -684,13 +847,13 @@ export class TextFileEditorModel extends BaseTextEditorModel implements ITextFil
+ 		// This code has been extracted to a different method because it caused a memory leak
+ 		// where `value` was captured in the content change listener closure scope.
+ 
+-		this._register(model.onDidChangeContent(e => this.onModelContentChanged(model, e.isUndoing || e.isRedoing)));
++		this._register(model.onDidChangeContent(e => this.onModelContentChanged(model, e)));
+ 		this._register(model.onDidChangeLanguage(() => this.onMaybeShouldChangeEncoding())); // detect possible encoding change via language specific settings
+ 
+ 		super.installModelListeners(model);
+ 	}
+ 
+-	private onModelContentChanged(model: ITextModel, isUndoingOrRedoing: boolean): void {
++	private onModelContentChanged(model: ITextModel, event: IModelContentChangedEvent): void {
+ 		this.trace(`onModelContentChanged() - enter`);
+ 
+ 		// In any case increment the version id because it tracks the textual content state of the model at all times
+@@ -700,7 +863,26 @@ export class TextFileEditorModel extends BaseTextEditorModel implements ITextFil
+ 		// Remember when the user changed the model through a undo/redo operation.
+ 		// We need this information to throttle save participants to fix
+ 		// https://github.com/microsoft/vscode/issues/102542
+-		if (isUndoingOrRedoing) {
++		if (this.sharedDocument) {
++			if (!this.ignoreDirtyOnModelContentChange) {
++				const raw = this.sharedDocument.text;
++				const eol = model.getEOL();
++				const after = model.getValue();
++				const before = normalizeStudioDocumentEOL(raw, eol);
++				let edit: StringEdit;
++				if (event.isEolChange) {
++					edit = studioDocumentDiff(raw, after);
++				} else {
++					const change = offsetEditFromContentChanges(event.changes);
++					edit = change.apply(before) === after ? projectStudioDocumentEdit(raw, eol, change) : studioDocumentEditorEdit(raw, after, eol);
++				}
++				this.sharedDocument.local(edit, this);
++			}
++			this._onDidChangeContent.fire();
++			return;
++		}
++
++		if (event.isUndoing || event.isRedoing) {
+ 			this.lastModelContentChangeFromUndoRedo = Date.now();
+ 		}
+ 
+@@ -757,6 +939,9 @@ export class TextFileEditorModel extends BaseTextEditorModel implements ITextFil
+ 	}
+ 
+ 	private async forceResolveFromFile(): Promise<void> {
++		if (this.sharedDocument) {
++			return;
++		}
+ 		if (this.isDisposed()) {
+ 			return; // return early when the model is invalid
+ 		}
+@@ -782,7 +967,7 @@ export class TextFileEditorModel extends BaseTextEditorModel implements ITextFil
+ 	}
+ 
+ 	isModified(): boolean {
+-		return this.isDirty();
++		return this.sharedDocument?.unconfirmed ?? this.isDirty();
+ 	}
+ 
+ 	setDirty(dirty: boolean): void {
+@@ -848,6 +1033,21 @@ export class TextFileEditorModel extends BaseTextEditorModel implements ITextFil
+ 			return false; // if model is in save conflict or error, do not save unless save reason is explicit
+ 		}
+ 
++		if (this.sharedDocument) {
++			const automatic = options.reason !== undefined && options.reason !== SaveReason.EXPLICIT;
++			if (automatic && !this.canAutoSave) {
++				return false;
++			}
++			const before = this.sharedDocument.lastSavedRevision;
++			const saved = await this.sharedDocument.save(automatic);
++			if (saved && before !== this.sharedDocument.lastSavedRevision && this.lastResolvedFileStat) {
++				this._onDidSave.fire({ reason: options.reason, stat: this.lastResolvedFileStat, source: options.source });
++			} else if (!saved && !automatic) {
++				this.notificationService.warn(localize('studioDocuments.saveBlocked', "The shared document was not saved. Review conflicts or check the connection and try again."));
++			}
++			return saved;
++		}
++
+ 		// Actually do save and log
+ 		this.trace('save() - enter');
+ 		await this.doSave(options);
+@@ -1221,6 +1421,10 @@ export class TextFileEditorModel extends BaseTextEditorModel implements ITextFil
+ 	private hasEncodingSetExplicitly = false;
+ 
+ 	setEncoding(encoding: string, mode: EncodingMode): Promise<void> {
++		if (this.sharedDocument) {
++			this.notificationService.info(localize('studioDocuments.encoding', "Shared documents retain their UTF-8 encoding."));
++			return Promise.resolve();
++		}
+ 
+ 		// Remember that an explicit encoding was set
+ 		this.hasEncodingSetExplicitly = true;
+@@ -1262,7 +1466,7 @@ export class TextFileEditorModel extends BaseTextEditorModel implements ITextFil
+ 	}
+ 
+ 	updatePreferredEncoding(encoding: string | undefined): void {
+-		if (!this.isNewEncoding(encoding)) {
++		if (this.sharedDocument || !this.isNewEncoding(encoding)) {
+ 			return;
+ 		}
+ 
+@@ -1291,7 +1495,9 @@ export class TextFileEditorModel extends BaseTextEditorModel implements ITextFil
+ 	//#endregion
+ 
+ 	private trace(msg: string): void {
+-		this.logService.trace(`[text file model] ${msg}`, this.resource.toString());
++		if (!this.sharedDocument) {
++			this.logService.trace(`[text file model] ${msg}`, this.resource.toString());
++		}
+ 	}
+ 
+ 	override isResolved(): this is IResolvedTextFileEditorModel {
+diff --git a/lib/vscode/src/vs/workbench/services/textfile/common/textFileEditorModelManager.ts b/lib/vscode/src/vs/workbench/services/textfile/common/textFileEditorModelManager.ts
+index 2f44eebb0db..28accf48d69 100644
+--- a/lib/vscode/src/vs/workbench/services/textfile/common/textFileEditorModelManager.ts
++++ b/lib/vscode/src/vs/workbench/services/textfile/common/textFileEditorModelManager.ts
+@@ -213,7 +213,7 @@ export class TextFileEditorModelManager extends Disposable implements ITextFileE
+ 					// find all models that related to source (can be many if resource is a folder)
+ 					const sourceModels: TextFileEditorModel[] = [];
+ 					for (const model of this.models) {
+-						if (this.uriIdentityService.extUri.isEqualOrParent(model.resource, source)) {
++						if (!model.sharedDocument && this.uriIdentityService.extUri.isEqualOrParent(model.resource, source)) {
+ 							sourceModels.push(model);
+ 						}
+ 					}
+@@ -282,7 +282,7 @@ export class TextFileEditorModelManager extends Disposable implements ITextFileE
+ 				e.waitUntil((async () => {
+ 					for (const { target } of e.files) {
+ 						const model = this.get(target);
+-						if (model && !model.isDisposed()) {
++						if (model && !model.sharedDocument && !model.isDisposed()) {
+ 							await model.revert();
+ 						}
+ 					}
+@@ -589,7 +589,7 @@ export class TextFileEditorModelManager extends Disposable implements ITextFileE
+ 		// quick return if model already disposed or not dirty and not resolving
+ 		if (
+ 			model.isDisposed() ||
+-			(!this.mapResourceToPendingModelResolvers.has(model.resource) && !model.isDirty())
++			(!this.mapResourceToPendingModelResolvers.has(model.resource) && !model.isModified())
+ 		) {
+ 			return true;
+ 		}
+@@ -611,8 +611,8 @@ export class TextFileEditorModelManager extends Disposable implements ITextFileE
+ 		// dirty model: we do not allow to dispose dirty models to prevent
+ 		// data loss cases. dirty models can only be disposed when they are
+ 		// either saved or reverted
+-		if (model.isDirty()) {
+-			await Event.toPromise(model.onDidChangeDirty);
++		if (model.isModified()) {
++			await Event.toPromise(model.sharedDocument ? model.onDidChangeSharedDocument : model.onDidChangeDirty);
+ 
+ 			return this.canDispose(model);
+ 		}
+diff --git a/lib/vscode/src/vs/workbench/services/textfile/common/textfiles.ts b/lib/vscode/src/vs/workbench/services/textfile/common/textfiles.ts
+index aa78d8b93c4..3562cb13190 100644
+--- a/lib/vscode/src/vs/workbench/services/textfile/common/textfiles.ts
++++ b/lib/vscode/src/vs/workbench/services/textfile/common/textfiles.ts
+@@ -549,6 +549,7 @@ export const enum TextFileReconcileResult {
+ }
+ 
+ export interface ITextFileEditorModel extends ITextEditorModel, IEncodingSupport, ILanguageSupport, IWorkingCopy {
++	readonly sharedDocument?: import('./studioDocumentsSession.js').StudioDocumentCopy;
+ 
+ 	readonly onDidSave: Event<ITextFileEditorModelSaveEvent>;
+ 	readonly onDidSaveError: Event<void>;
+diff --git a/lib/vscode/src/vs/workbench/services/textfile/test/browser/studioSharedEditor.test.ts b/lib/vscode/src/vs/workbench/services/textfile/test/browser/studioSharedEditor.test.ts
+new file mode 100644
+index 00000000000..b92ab7f466d
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/services/textfile/test/browser/studioSharedEditor.test.ts
+@@ -0,0 +1,85 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import assert from 'assert';
++import { VSBuffer } from '../../../../../base/common/buffer.js';
++import { Event } from '../../../../../base/common/event.js';
++import { URI } from '../../../../../base/common/uri.js';
++import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
++import { Range } from '../../../../../editor/common/core/range.js';
++import { shouldSynchronizeModel } from '../../../../../editor/common/model.js';
++import { FileService } from '../../../../../platform/files/common/fileService.js';
++import { InMemoryFileSystemProvider } from '../../../../../platform/files/common/inMemoryFilesystemProvider.js';
++import { NullLogService } from '../../../../../platform/log/common/log.js';
++import { StudioDocument, StudioDocumentsRequest } from '../../../../../platform/remote/common/studioDocuments.js';
++import { SaveReason } from '../../../../common/editor.js';
++import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
++import { BrowserTextFileService } from '../../browser/browserTextFileService.js';
++import { IStudioDocumentsService } from '../../common/studioDocumentsService.js';
++import { StudioDocumentsSession } from '../../common/studioDocumentsSession.js';
++import { TextFileEditorModel } from '../../common/textFileEditorModel.js';
++
++suite('Studio shared file editor', () => {
++	const disposables = ensureNoDisposablesAreLeakedInTestSuite();
++
++	test('uses the shared draft rather than disk, preserves mixed EOLs, and applies local-only undo', async () => {
++		const resource = URI.from({ scheme: 'vscode-remote', authority: 'test', path: '/shared.txt' });
++		const rawDisk = '\uFEFFdisk only\n';
++		const files = disposables.add(new FileService(new NullLogService()));
++		disposables.add(files.registerProvider(resource.scheme, disposables.add(new InMemoryFileSystemProvider())));
++		await files.writeFile(resource, VSBuffer.fromString(rawDisk));
++		const instantiation = disposables.add(workbenchInstantiationService({
++			fileService: () => files,
++			textFileService: service => disposables.add(service.createInstance(BrowserTextFileService)),
++		}, disposables));
++		let document: StudioDocument = { path: resource.path, revision: '1', text: 'a\r\nb\nc', dirty: true, conflict: false };
++		const requests: StudioDocumentsRequest[] = [];
++		const session = disposables.add(new StudioDocumentsSession({
++			listen: () => Event.None,
++			call: async <T>(_command: string, request: StudioDocumentsRequest) => {
++				requests.push(request);
++				if (request.op === 'edit') {
++					assert.strictEqual(request.revision, document.revision);
++					document = { ...document, revision: String(Number(document.revision) + 1), text: request.text, dirty: true };
++				} else if (request.op === 'save') {
++					assert.strictEqual(request.revision, document.revision);
++					document = { ...document, revision: String(Number(document.revision) + 1), dirty: false };
++				}
++				return { id: request.id, ok: true, document } as T;
++			}
++		}));
++		instantiation.stub(IStudioDocumentsService, { _serviceBrand: undefined, open: uri => session.open(uri.path), list: async () => [resource] });
++		const model = disposables.add(instantiation.createInstance(TextFileEditorModel, resource, undefined, undefined));
++		await model.resolve();
++		assert(model.isResolved() && model.sharedDocument);
++		const text = model.textEditorModel;
++		assert.deepStrictEqual([text.getLinesContent(), model.isDirty(), model.isModified(), shouldSynchronizeModel(text), model.getEncoding()], [['a', 'b', 'c'], true, false, false, 'utf8bom']);
++		assert.strictEqual(await model.save({ reason: SaveReason.AUTO }), false);
++		assert.deepStrictEqual(requests.map(request => request.op), ['open']);
++
++		text.pushEditOperations(null, [{ range: new Range(2, 2, 2, 2), text: '!' }], () => null);
++		assert.strictEqual(model.canAutoSave, true);
++		assert.strictEqual(await model.save({ reason: SaveReason.AUTO }), true);
++		assert.deepStrictEqual([document.text, model.isDirty(), model.isModified()], ['a\r\nb!\nc', false, false]);
++		const base = document;
++		document = { ...base, revision: '4', text: '>a\r\nb!\nc', dirty: true };
++		model.sharedDocument.receive({ op: 'change', baseRevision: base.revision, document, edits: [{ start: 0, end: 0, text: '>' }] });
++		assert.deepStrictEqual([text.getLinesContent(), model.isDirty(), model.canAutoSave], [['>a', 'b!', 'c'], true, false]);
++		await text.undo();
++		assert.deepStrictEqual(text.getLinesContent(), ['>a', 'b', 'c']);
++		await text.redo();
++		assert.deepStrictEqual(text.getLinesContent(), ['>a', 'b!', 'c']);
++		assert((await files.readFile(resource)).value.equals(VSBuffer.fromString(rawDisk)));
++		assert.deepStrictEqual(await model.backup({ isCancellationRequested: false, onCancellationRequested: Event.None }), {});
++
++		text.pushEditOperations(null, [{ range: new Range(1, 1, 1, 1), text: 'local' }], () => null);
++		const conflicting = { ...document, revision: '5', text: 'peer>a\r\nb!\nc' };
++		model.sharedDocument.receive({ op: 'change', baseRevision: document.revision, document: conflicting, edits: [{ start: 0, end: 0, text: 'peer' }] });
++		assert.deepStrictEqual([text.getLineContent(1), model.sharedDocument.conflictingDocument?.text, await model.save()], ['local>a', conflicting.text, false]);
++		assert.strictEqual(requests.filter(request => request.op === 'save').length, 1);
++		assert.strictEqual(model.sharedDocument.acceptShared(conflicting, model.sharedDocument.text), true);
++		assert.deepStrictEqual([text.getLineContent(1), model.isDirty(), model.isModified()], ['peer>a', true, false]);
++	});
++});
+diff --git a/lib/vscode/src/vs/workbench/services/workingCopy/common/workingCopy.ts b/lib/vscode/src/vs/workbench/services/workingCopy/common/workingCopy.ts
+index a33cf57efb1..ae9a7e69624 100644
+--- a/lib/vscode/src/vs/workbench/services/workingCopy/common/workingCopy.ts
++++ b/lib/vscode/src/vs/workbench/services/workingCopy/common/workingCopy.ts
+@@ -28,7 +28,10 @@ export const enum WorkingCopyCapabilities {
+ 	 * it is dirty and unsaved content will be
+ 	 * discarded without prompting if closed.
+ 	 */
+-	Scratchpad = 1 << 2
++	Scratchpad = 1 << 2,
++
++	/** Draft persistence is owned by an external authority, not the backup service. */
++	ExternalDraft = 1 << 3
+ }
+ 
+ /**
+@@ -135,6 +138,7 @@ export interface IWorkingCopy extends IWorkingCopyIdentifier {
+ 	 * The capabilities of the working copy.
+ 	 */
+ 	readonly capabilities: WorkingCopyCapabilities;
++	readonly canAutoSave?: boolean;
+ 
+ 
+ 	//#region Events
+diff --git a/lib/vscode/src/vs/workbench/services/workingCopy/common/workingCopyBackupTracker.ts b/lib/vscode/src/vs/workbench/services/workingCopy/common/workingCopyBackupTracker.ts
+index eb7608d9fe1..a80419f4347 100644
+--- a/lib/vscode/src/vs/workbench/services/workingCopy/common/workingCopyBackupTracker.ts
++++ b/lib/vscode/src/vs/workbench/services/workingCopy/common/workingCopyBackupTracker.ts
+@@ -167,6 +167,10 @@ export abstract class WorkingCopyBackupTracker extends Disposable {
+ 	}
+ 
+ 	private scheduleBackup(workingCopy: IWorkingCopy): void {
++		if (workingCopy.capabilities & WorkingCopyCapabilities.ExternalDraft) {
++			this.cancelBackupOperation(workingCopy);
++			return;
++		}
+ 
+ 		// Clear any running backup operation
+ 		this.cancelBackupOperation(workingCopy);
+diff --git a/lib/vscode/src/vs/workbench/test/browser/workbenchTestServices.ts b/lib/vscode/src/vs/workbench/test/browser/workbenchTestServices.ts
+index f843934c739..1421038d6b0 100644
+--- a/lib/vscode/src/vs/workbench/test/browser/workbenchTestServices.ts
++++ b/lib/vscode/src/vs/workbench/test/browser/workbenchTestServices.ts
+@@ -188,6 +188,7 @@ import { EncodingOracle, IEncodingOverride } from '../../services/textfile/brows
+ import { UTF16be, UTF16le, UTF8_with_bom } from '../../services/textfile/common/encoding.js';
+ import { ITextEditorService, TextEditorService } from '../../services/textfile/common/textEditorService.js';
+ import { TextFileEditorModel } from '../../services/textfile/common/textFileEditorModel.js';
++import { IStudioDocumentsService } from '../../services/textfile/common/studioDocumentsService.js';
+ import { IReadTextFileOptions, ITextFileEditorModel, ITextFileEditorModelManager, ITextFileService, ITextFileStreamContent, IWriteTextFileOptions } from '../../services/textfile/common/textfiles.js';
+ import { TextModelResolverService } from '../../services/textmodelResolver/common/textModelResolverService.js';
+ import { UntitledTextEditorInput } from '../../services/untitled/common/untitledTextEditorInput.js';
+@@ -367,6 +368,7 @@ export function workbenchInstantiationService(
+ 	instantiationService.stub(IDecorationsService, new TestDecorationsService());
+ 	instantiationService.stub(IExtensionService, new TestExtensionService());
+ 	instantiationService.stub(IWorkingCopyFileService, disposables.add(instantiationService.createInstance(WorkingCopyFileService)));
++	instantiationService.stub(IStudioDocumentsService, { _serviceBrand: undefined, open: async () => undefined, list: async () => undefined });
+ 	instantiationService.stub(ITextFileService, overrides?.textFileService ? overrides.textFileService(instantiationService) : disposables.add(<ITextFileService>instantiationService.createInstance(TestTextFileService)));
+ 	instantiationService.stub(IHostService, <IHostService>instantiationService.createInstance(TestHostService));
+ 	instantiationService.stub(ITextModelService, <ITextModelService>disposables.add(instantiationService.createInstance(TextModelResolverService)));
+@@ -580,7 +582,7 @@ class TestEnvironmentServiceWithArgs extends BrowserWorkbenchEnvironmentService
+ 	args = [];
+ }
+ 
+-export const TestEnvironmentService = new TestEnvironmentServiceWithArgs('', URI.file('tests').with({ scheme: 'vscode-tests' }), Object.create(null), TestProductService);
++export const TestEnvironmentService = new TestEnvironmentServiceWithArgs('', URI.file('tests').with({ scheme: 'vscode-tests' }), { userDataPath: '/test-user-data' }, TestProductService);
+ 
+ export class TestProgressService implements IProgressService {
+ 
+diff --git a/lib/vscode/src/vs/workbench/workbench.common.main.ts b/lib/vscode/src/vs/workbench/workbench.common.main.ts
+index 82ef60daaee..63999e134d8 100644
+--- a/lib/vscode/src/vs/workbench/workbench.common.main.ts
++++ b/lib/vscode/src/vs/workbench/workbench.common.main.ts
+@@ -285,6 +285,7 @@ import './contrib/quickaccess/browser/quickAccess.contribution.js';
+ import './contrib/files/browser/explorerViewlet.js';
+ import './contrib/files/browser/fileActions.contribution.js';
+ import './contrib/files/browser/files.contribution.js';
++import './contrib/files/browser/studioDocumentsActions.js';
+ 
+ // Bulk Edit
+ import './contrib/bulkEdit/browser/bulkEditService.js';
