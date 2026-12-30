@@ -1,5 +1,5 @@
 diff --git a/lib/vscode/src/vs/workbench/services/textfile/common/studioDocumentsService.ts b/lib/vscode/src/vs/workbench/services/textfile/common/studioDocumentsService.ts
-index 9fb671747ed..56b7740bf9e 100644
+index 9fb671747ed..da3f8844a4f 100644
 --- a/lib/vscode/src/vs/workbench/services/textfile/common/studioDocumentsService.ts
 +++ b/lib/vscode/src/vs/workbench/services/textfile/common/studioDocumentsService.ts
 @@ -13,6 +13,8 @@ import { createDecorator } from '../../../../platform/instantiation/common/insta
@@ -20,12 +20,13 @@ index 9fb671747ed..56b7740bf9e 100644
  	) {
  		super();
  	}
-@@ -69,6 +73,10 @@ export class StudioDocumentsService extends Disposable implements IStudioDocumen
+@@ -69,6 +73,11 @@ export class StudioDocumentsService extends Disposable implements IStudioDocumen
  		if (!this.product.studioManagedView || resource.scheme !== Schemas.vscodeRemote || resource.authority !== this.remoteAgent.getConnection()?.remoteAuthority || resource.query || resource.fragment) {
  			return undefined;
  		}
 +		// Workspace folder updates save this control file through the native JSON editing service.
-+		if (this.uriIdentityService.extUri.isEqual(resource, this.workspaceContextService.getWorkspace().configuration)) {
++		const workspaceConfig = this.workspaceContextService.getWorkspace().configuration;
++		if (workspaceConfig && this.uriIdentityService.extUri.isEqual(resource, workspaceConfig)) {
 +			return undefined;
 +		}
  		try {
