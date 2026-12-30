@@ -1,0 +1,388 @@
+diff --git a/lib/vscode/src/vs/platform/remote/common/studioDocuments.ts b/lib/vscode/src/vs/platform/remote/common/studioDocuments.ts
+new file mode 100644
+index 00000000000..7e313574267
+--- /dev/null
++++ b/lib/vscode/src/vs/platform/remote/common/studioDocuments.ts
+@@ -0,0 +1,44 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++export const studioDocumentsChannelName = 'kkStudioDocuments';
++export const studioDocumentsFrameLimit = 16 * 1024 * 1024;
++
++export interface StudioDocument {
++	readonly path: string;
++	readonly revision: string;
++	readonly text: string;
++	readonly dirty: boolean;
++	readonly conflict: boolean;
++}
++
++export interface StudioDocumentEdit {
++	readonly start: number;
++	readonly end: number;
++	readonly text: string;
++}
++
++export type StudioDocumentsOperation =
++	| { readonly op: 'list' }
++	| { readonly op: 'open' | 'disk' | 'close'; readonly path: string }
++	| { readonly op: 'save'; readonly path: string; readonly revision: string }
++	| { readonly op: 'revert'; readonly path: string; readonly revision: string; readonly digest: string }
++	| { readonly op: 'edit'; readonly path: string; readonly revision: string; readonly text: string; readonly edits: readonly StudioDocumentEdit[] };
++
++export type StudioDocumentsRequest = StudioDocumentsOperation & { readonly id: string };
++
++export type StudioDocumentsFailure = 'STALE' | 'DISK_CHANGED' | 'UNAVAILABLE' | 'INVALID' | 'UNSUPPORTED' | 'LIMIT' | 'UNCERTAIN';
++
++export type StudioDocumentsReply = { readonly id: string } & (
++	| { readonly ok: true; readonly document?: StudioDocument; readonly paths?: readonly string[]; readonly disk?: { readonly text: string; readonly digest: string } }
++	| { readonly ok: false; readonly code: StudioDocumentsFailure; readonly document?: StudioDocument }
++);
++
++export interface StudioDocumentsChange {
++	readonly op: 'change';
++	readonly document: StudioDocument;
++	readonly baseRevision: string;
++	readonly edits?: readonly StudioDocumentEdit[];
++}
+diff --git a/lib/vscode/src/vs/server/node/serverServices.ts b/lib/vscode/src/vs/server/node/serverServices.ts
+index 6c9b4d27401..f33288dc265 100644
+--- a/lib/vscode/src/vs/server/node/serverServices.ts
++++ b/lib/vscode/src/vs/server/node/serverServices.ts
+@@ -114,10 +114,14 @@ import type { IUserDataProfilesMainService } from '../../platform/userDataProfil
+ import { SANDBOX_HELPER_CHANNEL_NAME, SandboxHelperChannel } from '../../platform/sandbox/common/sandboxHelperIpc.js';
+ import { SandboxHelperService } from '../../platform/sandbox/node/sandboxHelper.js';
+ import { ManagedViewTracker } from './managedViews.js';
++import { studioDocumentsChannelName } from '../../platform/remote/common/studioDocuments.js';
++import { StudioDocumentsChannel, studioDocumentsBridgeTokenVariable } from './studioDocumentsChannel.js';
+ 
+ const eventPrefix = 'monacoworkbench';
+ 
+ export async function setupServerServices(connectionToken: ServerConnectionToken, args: ServerParsedArgs, REMOTE_DATA_FOLDER: string, disposables: DisposableStore) {
++	const documentsToken = process.env[studioDocumentsBridgeTokenVariable];
++	delete process.env[studioDocumentsBridgeTokenVariable];
+ 	const githubEnvironment = readGithubEnvironmentOptions(process.env);
+ 	if (githubEnvironment && !(args['agent-host-port'] || args['agent-host-path'])) {
+ 		throw new Error('GitHub environment hosting requires an explicitly spawned agent host');
+@@ -435,6 +439,7 @@ export async function setupServerServices(connectionToken: ServerConnectionToken
+ 		const languagePackService = accessor.get(ILanguagePackService);
+ 		const remoteExtensionEnvironmentChannel = new RemoteAgentEnvironmentChannel(connectionToken, environmentService, userDataProfilesService, extensionHostStatusService, logService);
+ 		socketServer.registerChannel('remoteextensionsenvironment', remoteExtensionEnvironmentChannel);
++		socketServer.registerChannel(studioDocumentsChannelName, disposables.add(new StudioDocumentsChannel(socketServer, managedViews, process.env.KK_STUDIO_IDE_BRIDGE_URL, documentsToken)));
+ 
+ 		const telemetryChannel = new ServerTelemetryChannel(accessor.get(IServerTelemetryService), oneDsAppender);
+ 		socketServer.registerChannel('telemetry', telemetryChannel);
+diff --git a/lib/vscode/src/vs/server/node/studioDocumentsChannel.ts b/lib/vscode/src/vs/server/node/studioDocumentsChannel.ts
+new file mode 100644
+index 00000000000..eb4c75ce012
+--- /dev/null
++++ b/lib/vscode/src/vs/server/node/studioDocumentsChannel.ts
+@@ -0,0 +1,215 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { Emitter, Event } from '../../base/common/event.js';
++import { Disposable, DisposableMap, MutableDisposable } from '../../base/common/lifecycle.js';
++import { IPCServer, IServerChannel } from '../../base/parts/ipc/common/ipc.js';
++import { RemoteAgentConnectionContext } from '../../platform/remote/common/remoteAgentEnvironment.js';
++import { StudioDocumentsChange, StudioDocumentsFailure, studioDocumentsFrameLimit, StudioDocumentsReply, StudioDocumentsRequest } from '../../platform/remote/common/studioDocuments.js';
++import { ManagedViewTracker } from './managedViews.js';
++import WebSocket from 'ws';
++
++export const studioDocumentsBridgeTokenVariable = 'KK_STUDIO_IDE_BRIDGE_DOCUMENTS_TOKEN';
++
++function failure(id: string, code: StudioDocumentsFailure): StudioDocumentsReply {
++	return { id, ok: false, code };
++}
++
++function bridgeEndpoint(baseUrl: string | undefined, token: string | undefined): { url: URL; token: string } | undefined {
++	if (!baseUrl || !token || !/^[\x21-\x7e]+$/.test(token)) {
++		return undefined;
++	}
++	try {
++		const url = new URL('/bridge/documents', baseUrl);
++		if (!['http:', 'ws:'].includes(url.protocol) || !['127.0.0.1', '[::1]'].includes(url.hostname) || url.username || url.password) {
++			return undefined;
++		}
++		url.protocol = 'ws:';
++		return { url, token };
++	} catch {
++		return undefined;
++	}
++}
++
++class BridgeSocket extends Disposable {
++	private readonly socket: WebSocket;
++	private readonly pending = new Map<string, { resolve(reply: StudioDocumentsReply): void; timer: ReturnType<typeof setTimeout>; sent: boolean }>();
++	private readonly waiting = new Map<string, string>();
++	private closed = false;
++
++	constructor(url: URL, token: string, private readonly accepts: () => boolean, change: (event: StudioDocumentsChange) => void, onClose: () => void) {
++		super();
++		this.socket = new WebSocket(url, { headers: { Authorization: `Bearer ${token}` }, maxPayload: studioDocumentsFrameLimit, perMessageDeflate: false, handshakeTimeout: 10000 });
++		this.socket.on('open', () => {
++			for (const [id, text] of this.waiting) {
++				this.send(id, text);
++			}
++			this.waiting.clear();
++		});
++		this.socket.on('error', () => this.dispose());
++		this.socket.on('close', () => {
++			this.dispose();
++			onClose();
++		});
++		this.socket.on('message', (data, binary) => {
++			if (binary || !this.accepts() || this.closed) {
++				this.dispose();
++				return;
++			}
++			try {
++				const frame: StudioDocumentsReply | StudioDocumentsChange = JSON.parse(data.toString());
++				if ('op' in frame && frame.op === 'change') {
++					change(frame);
++				} else if ('id' in frame && (frame.ok === true || frame.ok === false)) {
++					const entry = this.pending.get(frame.id);
++					if (entry) {
++						this.pending.delete(frame.id);
++						clearTimeout(entry.timer);
++						entry.resolve(frame);
++					}
++				} else {
++					this.dispose();
++				}
++			} catch {
++				this.dispose();
++			}
++		});
++	}
++
++	request(id: string, text: string): Promise<StudioDocumentsReply> {
++		if (this.closed || !this.accepts()) {
++			this.dispose();
++			return Promise.resolve(failure(id, 'UNAVAILABLE'));
++		}
++		if (this.pending.has(id)) {
++			return Promise.resolve(failure(id, 'INVALID'));
++		}
++		if (this.pending.size >= 32) {
++			return Promise.resolve(failure(id, 'LIMIT'));
++		}
++		return new Promise(resolve => {
++			const timer = setTimeout(() => this.dispose(), 30000);
++			this.pending.set(id, { resolve, timer, sent: false });
++			if (this.socket.readyState === WebSocket.CONNECTING) {
++				this.waiting.set(id, text);
++			} else {
++				this.send(id, text);
++			}
++		});
++	}
++
++	private send(id: string, text: string): void {
++		const entry = this.pending.get(id);
++		if (!entry || this.socket.readyState !== WebSocket.OPEN || !this.accepts()) {
++			this.dispose();
++			return;
++		}
++		entry.sent = true;
++		this.socket.send(text, error => {
++			if (error) {
++				this.dispose();
++			}
++		});
++	}
++
++	override dispose(): void {
++		if (this.closed) {
++			return;
++		}
++		this.closed = true;
++		this.socket.terminate();
++		for (const [id, entry] of this.pending) {
++			clearTimeout(entry.timer);
++			entry.resolve(failure(id, entry.sent ? 'UNCERTAIN' : 'UNAVAILABLE'));
++		}
++		this.pending.clear();
++		this.waiting.clear();
++		super.dispose();
++	}
++}
++
++class BridgeConnection extends Disposable {
++	readonly socket = this._register(new MutableDisposable<BridgeSocket>());
++	readonly change = this._register(new Emitter<StudioDocumentsChange>());
++	readonly disconnect = this._register(new Emitter<void>());
++}
++
++/** The context object is issued by the management socket server, never taken from request arguments. */
++export class StudioDocumentsChannel extends Disposable implements IServerChannel<RemoteAgentConnectionContext> {
++	private readonly connections = this._register(new DisposableMap<RemoteAgentConnectionContext, BridgeConnection>());
++	private readonly endpoint: ReturnType<typeof bridgeEndpoint>;
++
++	constructor(server: IPCServer<RemoteAgentConnectionContext>, private readonly views: Pick<ManagedViewTracker, 'accepts'>, url: string | undefined, token: string | undefined) {
++		super();
++		this.endpoint = bridgeEndpoint(url, token);
++		this._register(server.onDidRemoveConnection(({ ctx }) => this.connections.deleteAndDispose(ctx)));
++	}
++
++	private accepts(ctx: RemoteAgentConnectionContext): boolean {
++		return !!ctx.viewId && !!ctx.bindingEpoch && this.views.accepts(ctx.viewId, ctx.bindingEpoch);
++	}
++
++	private connection(ctx: RemoteAgentConnectionContext): BridgeConnection {
++		let connection = this.connections.get(ctx);
++		if (!connection) {
++			connection = new BridgeConnection();
++			this.connections.set(ctx, connection);
++		}
++		return connection;
++	}
++
++	listen<T>(ctx: RemoteAgentConnectionContext, event: string): Event<T> {
++		if (!this.endpoint || !this.accepts(ctx)) {
++			return Event.None;
++		}
++		const connection = this.connection(ctx);
++		// Disconnect is IPC transport lifecycle only; it is never sent to the Daemon.
++		return (event === 'change' ? connection.change.event : event === 'disconnect' ? connection.disconnect.event : Event.None) as Event<T>;
++	}
++
++	async call<T>(ctx: RemoteAgentConnectionContext, command: string, request?: StudioDocumentsRequest): Promise<T> {
++		return await this.request(ctx, command, request) as T;
++	}
++
++	private async request(ctx: RemoteAgentConnectionContext, command: string, request: StudioDocumentsRequest | undefined): Promise<StudioDocumentsReply> {
++		if (command !== 'request' || typeof request?.id !== 'string' || !/^[\x21-\x7e]{1,64}$/.test(request.id)) {
++			return failure('', 'INVALID');
++		}
++		const { id } = request;
++		if (!this.accepts(ctx) || !this.endpoint) {
++			this.connections.deleteAndDispose(ctx);
++			return failure(id, 'UNAVAILABLE');
++		}
++		// Forward only the document protocol fields, not arbitrary IPC properties.
++		const { op } = request;
++		let message: StudioDocumentsRequest;
++		switch (op) {
++			case 'list': message = { id, op }; break;
++			case 'open': case 'close': case 'disk': message = { id, op, path: request.path }; break;
++			case 'save': message = { id, op, path: request.path, revision: request.revision }; break;
++			case 'revert': message = { id, op, path: request.path, revision: request.revision, digest: request.digest }; break;
++			case 'edit': message = { id, op, path: request.path, revision: request.revision, text: request.text, edits: request.edits }; break;
++			default: return failure(id, 'INVALID');
++		}
++		const text = JSON.stringify(message);
++		if (Buffer.byteLength(text) > studioDocumentsFrameLimit) {
++			return failure(id, 'LIMIT');
++		}
++		const connection = this.connection(ctx);
++		if (!connection.socket.value) {
++			const url = new URL(this.endpoint.url);
++			url.searchParams.set('viewId', ctx.viewId!);
++			url.searchParams.set('bindingEpoch', ctx.bindingEpoch!);
++			const socket = new BridgeSocket(url, this.endpoint.token, () => this.accepts(ctx), change => connection.change.fire(change), () => {
++				if (connection.socket.value === socket) {
++					connection.socket.clear();
++					connection.disconnect.fire();
++				}
++			});
++			connection.socket.value = socket;
++		}
++		return connection.socket.value.request(id, text);
++	}
++}
+diff --git a/lib/vscode/src/vs/server/test/node/studioDocumentsChannel.test.ts b/lib/vscode/src/vs/server/test/node/studioDocumentsChannel.test.ts
+new file mode 100644
+index 00000000000..6381de09b8a
+--- /dev/null
++++ b/lib/vscode/src/vs/server/test/node/studioDocumentsChannel.test.ts
+@@ -0,0 +1,84 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import assert from 'assert';
++import { once } from 'events';
++import { VSBuffer } from '../../../base/common/buffer.js';
++import { Emitter, Event } from '../../../base/common/event.js';
++import { IPCClient } from '../../../base/parts/ipc/common/ipc.js';
++import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../base/test/common/utils.js';
++import { RemoteAgentConnectionContext } from '../../../platform/remote/common/remoteAgentEnvironment.js';
++import { StudioDocumentsChange, studioDocumentsChannelName, StudioDocumentsReply } from '../../../platform/remote/common/studioDocuments.js';
++import { SocketServer } from '../../node/serverServices.js';
++import { StudioDocumentsChannel } from '../../node/studioDocumentsChannel.js';
++import { WebSocket, WebSocketServer } from 'ws';
++
++suite('Studio documents IPC transport', () => {
++	const disposables = ensureNoDisposablesAreLeakedInTestSuite();
++
++	test('uses server-side identity, routes replies and changes, and closes with the management connection', async () => {
++		const bridge = new WebSocketServer({ host: '127.0.0.1', port: 0 });
++		await once(bridge, 'listening');
++		try {
++			const address = bridge.address();
++			assert(address && typeof address !== 'string');
++			const server = disposables.add(new SocketServer<RemoteAgentConnectionContext>());
++			const viewId = '4cfc8329-f732-479a-a458-cfea12345678';
++			let authorized = true;
++			const token = 'test-only-document-token';
++			server.registerChannel(studioDocumentsChannelName, disposables.add(new StudioDocumentsChannel(server, {
++				accepts: (id, epoch) => authorized && id === viewId && epoch === '7'
++			}, `http://127.0.0.1:${address.port}`, token)));
++
++			function connect(binding: Pick<RemoteAgentConnectionContext, 'viewId' | 'bindingEpoch'>) {
++				const toClient = disposables.add(new Emitter<VSBuffer>());
++				const toServer = disposables.add(new Emitter<VSBuffer>());
++				const disconnect = disposables.add(new Emitter<void>());
++				server.acceptConnection({ onMessage: toServer.event, send: value => queueMicrotask(() => toClient.fire(value)) }, disconnect.event, binding);
++				const client = disposables.add(new IPCClient<RemoteAgentConnectionContext>({ onMessage: toClient.event, send: value => queueMicrotask(() => toServer.fire(value)) }, {
++					clientId: 'renderer', remoteAuthority: 'test', viewId, bindingEpoch: '99'
++				}));
++				return { disconnect, channel: client.getChannel(studioDocumentsChannelName) };
++			}
++
++			const unmanaged = connect({ viewId: undefined, bindingEpoch: undefined });
++			assert.deepStrictEqual(await unmanaged.channel.call('request', { id: 'denied', op: 'list' }), { id: 'denied', ok: false, code: 'UNAVAILABLE' });
++			unmanaged.disconnect.fire();
++			const managed = connect({ viewId, bindingEpoch: '7' });
++			const changed = Event.toPromise(managed.channel.listen<StudioDocumentsChange>('change'));
++			const document = { path: '/test.txt', revision: '12', text: '你好\r\n', dirty: true, conflict: false };
++			const first = managed.channel.call<StudioDocumentsReply>('request', { id: 'a', op: 'open', path: document.path, viewId: 'ignored', bindingEpoch: '99' });
++			const second = managed.channel.call<StudioDocumentsReply>('request', { id: 'b', op: 'list' });
++			const [socket, upgrade] = await once(bridge, 'connection');
++			assert(socket instanceof WebSocket);
++			const frames: Array<{ value: object; binary: boolean }> = [];
++			const change = { op: 'change', baseRevision: '11', document };
++			socket.on('message', (raw, binary) => {
++				frames.push({ value: JSON.parse(raw.toString()), binary });
++				if (frames.length === 2) {
++					socket.send(JSON.stringify({ id: 'b', ok: true, paths: [document.path] }));
++					socket.send(JSON.stringify({ id: 'a', ok: true, document }));
++					socket.send(JSON.stringify(change));
++				}
++			});
++			assert.deepStrictEqual(await Promise.all([first, second, changed]), [{ id: 'a', ok: true, document }, { id: 'b', ok: true, paths: [document.path] }, change]);
++			assert.deepStrictEqual([upgrade.url, upgrade.headers.authorization === `Bearer ${token}`, frames], [
++				`/bridge/documents?viewId=${viewId}&bindingEpoch=7`, true,
++				[{ value: { id: 'a', op: 'open', path: document.path }, binary: false }, { value: { id: 'b', op: 'list' }, binary: false }]
++			]);
++			const closed = once(socket, 'close');
++			authorized = false;
++			assert.deepStrictEqual(await managed.channel.call('request', { id: 'revoked', op: 'list' }), { id: 'revoked', ok: false, code: 'UNAVAILABLE' });
++			managed.disconnect.fire();
++			await closed;
++			assert.strictEqual(frames.length, 2);
++		} finally {
++			for (const socket of bridge.clients) {
++				socket.terminate();
++			}
++			await new Promise<void>(resolve => bridge.close(() => resolve()));
++		}
++	});
++});
