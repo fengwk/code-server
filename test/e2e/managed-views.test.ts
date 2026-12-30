@@ -5,6 +5,7 @@ import * as http from "http"
 import { createProxyServer } from "http-proxy"
 import { AddressInfo, Socket, createConnection } from "net"
 import * as path from "path"
+import { setTimeout as observeFor } from "timers/promises"
 import { Browser, BrowserContext, Page } from "playwright"
 import { WebSocket, WebSocketServer } from "ws"
 import { expect, test } from "./baseFixture"
@@ -17,6 +18,7 @@ const CORE_ASSET_BASE = "/ide-static/test/lib/vscode/"
 // Browser dependency subtrees staged by Studio for this smoke flow, not arbitrary host modules.
 const CORE_ASSET_PATHS = [
   "out/",
+  "node_modules/@vscode/diff/dist/",
   "node_modules/vscode-oniguruma/release/",
   "node_modules/vscode-textmate/release/",
   "node_modules/@xterm/xterm/lib/",
@@ -755,7 +757,12 @@ test.describe("managed views", () => {
   test.describe("shared documents", () => {
     const basename = "shared-draft.txt"
     const bearer = "fixture-only-document-bearer"
-    let editReceived = false
+    const autoSaveDelay = 300
+    let draftText: string
+    let holdNextEditFrom: string | undefined
+    let pendingEdit: (() => void) | undefined
+    let staleReplies: number
+    let savedBy: string[]
 
     test.use({
       // eslint-disable-next-line no-empty-pattern
@@ -768,12 +775,17 @@ test.describe("managed views", () => {
         const bridge = new WebSocketServer({ host: "127.0.0.1", port: 0 })
         await once(bridge, "listening")
         const opened = new Set<WebSocket>()
-        editReceived = false
+        draftText = document.text
+        holdNextEditFrom = undefined
+        pendingEdit = undefined
+        staleReplies = 0
+        savedBy = []
         bridge.on("connection", (socket, req) => {
           const url = new URL(req.url!, "http://127.0.0.1")
           expect(req.headers.authorization === `Bearer ${bearer}`).toBe(true)
           expect(url.pathname).toBe("/bridge/documents")
-          expect([VIEW_A, VIEW_B]).toContain(url.searchParams.get("viewId"))
+          const viewId = url.searchParams.get("viewId")!
+          expect([VIEW_A, VIEW_B]).toContain(viewId)
           expect(url.searchParams.get("bindingEpoch")).toBe("1")
           socket.on("close", () => opened.delete(socket))
           socket.on("message", (raw, binary) => {
@@ -799,41 +811,54 @@ test.describe("managed views", () => {
               send({})
               return
             }
-            if (revision !== document.revision) {
-              socket.send(JSON.stringify({ id, ok: false, code: "STALE", document }))
+            const commit = () => {
+              if (op === "save") {
+                savedBy.push(viewId)
+              }
+              if (revision !== document.revision) {
+                staleReplies++
+                socket.send(JSON.stringify({ id, ok: false, code: "STALE", document }))
+                return
+              }
+              expect(["edit", "save"]).toContain(op)
+              if (op === "edit") {
+                let offset = 0
+                let applied = ""
+                for (const edit of edits) {
+                  expect(offset).toBeLessThanOrEqual(edit.start)
+                  expect(edit.start).toBeLessThanOrEqual(edit.end)
+                  expect(edit.end).toBeLessThanOrEqual(document.text.length)
+                  applied += document.text.slice(offset, edit.start) + edit.text
+                  offset = edit.end
+                }
+                expect(applied + document.text.slice(offset)).toBe(text)
+              } else {
+                expect(document.dirty).toBe(true)
+                writeFileSync(file, "\uFEFF" + document.text)
+              }
+              document = {
+                ...document,
+                text: op === "edit" ? text : document.text,
+                revision: String(Number(revision) + 1),
+                dirty: op === "edit",
+              }
+              draftText = document.text
+              send({ document })
+              for (const peer of opened) {
+                if (peer !== socket && peer.readyState === WebSocket.OPEN) {
+                  peer.send(JSON.stringify({ op: "change", document, baseRevision: revision, edits }))
+                }
+              }
+            }
+            if (op === "edit" && holdNextEditFrom === viewId) {
+              // Hold before CAS, not after commit: the other client must win on this same base.
+              expect(revision).toBe(document.revision)
+              expect(pendingEdit).toBeUndefined()
+              holdNextEditFrom = undefined
+              pendingEdit = commit
               return
             }
-            expect(["edit", "save"]).toContain(op)
-            if (op === "edit") {
-              let offset = 0
-              let applied = ""
-              for (const edit of edits) {
-                expect(offset).toBeLessThanOrEqual(edit.start)
-                expect(edit.start).toBeLessThanOrEqual(edit.end)
-                expect(edit.end).toBeLessThanOrEqual(document.text.length)
-                applied += document.text.slice(offset, edit.start) + edit.text
-                offset = edit.end
-              }
-              expect(applied + document.text.slice(offset)).toBe(text)
-            } else {
-              expect(document.dirty).toBe(true)
-              writeFileSync(file, "\uFEFF" + document.text)
-            }
-            document = {
-              ...document,
-              text: op === "edit" ? text : document.text,
-              revision: String(Number(revision) + 1),
-              dirty: op === "edit",
-            }
-            send({ document })
-            if (op === "edit") {
-              editReceived = true
-            }
-            for (const peer of opened) {
-              if (peer !== socket && peer.readyState === WebSocket.OPEN) {
-                peer.send(JSON.stringify({ op: "change", document, baseRevision: revision, edits }))
-              }
-            }
+            commit()
           })
         })
         try {
@@ -859,48 +884,81 @@ test.describe("managed views", () => {
       },
     })
 
-    test("shares unsaved text and preserves peer edits across native undo and save", async ({
-      browser,
-      codeServer,
-    }) => {
+    async function openSharedViews(browser: Browser, codeServer: CodeServer, secondAutoSave = false) {
       const address = await codeServer.address()
       const workspace = await codeServer.workspaceDir
       const firstWorkspace = path.join(workspace, "first.code-workspace")
       const secondWorkspace = path.join(workspace, "second.code-workspace")
-      const configuration = JSON.stringify({ folders: [{ path: workspace }], settings: { "files.autoSave": "off" } })
-      await Promise.all([fs.writeFile(firstWorkspace, configuration), fs.writeFile(secondWorkspace, configuration)])
+      const configuration = (autoSave: boolean) =>
+        JSON.stringify({
+          folders: [{ path: workspace }],
+          settings: {
+            "files.autoSave": autoSave ? "afterDelay" : "off",
+            "files.autoSaveDelay": autoSaveDelay,
+            "diffEditor.useInlineViewWhenSpaceIsLimited": false,
+          },
+        })
+      await Promise.all([
+        fs.writeFile(firstWorkspace, configuration(false)),
+        fs.writeFile(secondWorkspace, configuration(secondAutoSave)),
+      ])
       await register(address, VIEW_A, "1", firstWorkspace)
       await register(address, VIEW_B, "1", secondWorkspace)
       const first = await openView(browser, address, VIEW_A, "1", firstWorkspace)
-      const second = await openView(browser, address, VIEW_B, "1", secondWorkspace)
+      try {
+        const second = await openView(browser, address, VIEW_B, "1", secondWorkspace)
+        return { first, second, file: path.join(workspace, basename) }
+      } catch (error) {
+        await first.context.close()
+        throw error
+      }
+    }
+
+    const lines = ".editor-group-container.active .editor-instance .view-lines:visible"
+
+    async function openSharedFile(page: Page) {
+      const frame = page.frameLocator("iframe")
+      await frame.locator(".explorer-folders-view").getByText(basename, { exact: true }).dblclick({ timeout: 30000 })
+      const editor = frame.locator(lines)
+      await expect(editor).toContainText("base")
+      return editor
+    }
+
+    async function insert(page: Page, at: "start" | "end", character: string) {
+      await page.frameLocator("iframe").locator(lines).click()
+      await page.keyboard.press(at === "start" ? "Control+Home" : "Control+End")
+      await page.keyboard.type(character)
+    }
+
+    async function runSharedCommand(page: Page, title: string) {
+      await openCommandPalette(page)
+      const picker = page.frameLocator("iframe").locator(".quick-input-widget")
+      await picker.locator("input").fill(`>File: ${title}`)
+      await picker.locator("a").filter({ hasText: title }).click({ timeout: 10000 })
+      return picker
+    }
+
+    test("shares unsaved text and preserves peer edits across native undo and save", async ({
+      browser,
+      codeServer,
+    }) => {
+      const { first, second, file } = await openSharedViews(browser, codeServer)
       const frameA = first.page.frameLocator("iframe")
       const frameB = second.page.frameLocator("iframe")
-      const lines = ".editor-group-container.active .editor-instance .view-lines:visible"
       try {
-        await frameA.locator(".explorer-folders-view").getByText(basename, { exact: true }).dblclick({ timeout: 30000 })
-        const firstLines = frameA.locator(lines)
-        await firstLines.click()
-        await first.page.keyboard.press("Control+Home")
-        await first.page.keyboard.type("A")
+        const firstLines = await openSharedFile(first.page)
+        await insert(first.page, "start", "A")
         await expect(firstLines).toContainText("Abase")
         await expect(frameA.locator(".tab.dirty").filter({ hasText: basename })).toHaveCount(1)
-        expect(await fs.readFile(path.join(workspace, basename), "utf8")).toBe("\uFEFFbase\nlast\n")
+        expect(await fs.readFile(file, "utf8")).toBe("\uFEFFbase\nlast\n")
 
-        await expect.poll(() => editReceived).toBe(true)
-        await openCommandPalette(second.page)
-        const picker = frameB.locator(".quick-input-widget")
-        await picker.locator("input").fill(">File: Open Unsaved Shared Document")
-        await picker
-          .locator("a")
-          .filter({ hasText: /Open Unsaved Shared Document/ })
-          .click()
+        await expect.poll(() => draftText).toBe("Abase\nlast\n")
+        const picker = await runSharedCommand(second.page, "Open Unsaved Shared Document")
         await picker.getByText(basename, { exact: true }).click()
         const secondLines = frameB.locator(lines)
         await expect(secondLines).toContainText("Abase")
         await expect(frameB.locator(".tab.dirty").filter({ hasText: basename })).toHaveCount(1)
-        await secondLines.click()
-        await second.page.keyboard.press("Control+End")
-        await second.page.keyboard.type("B")
+        await insert(second.page, "end", "B")
         await expect(firstLines).toContainText("B")
 
         await firstLines.click()
@@ -909,10 +967,104 @@ test.describe("managed views", () => {
         await expect(secondLines).not.toContainText("Abase")
         await expect(secondLines).toContainText("B")
         await first.page.keyboard.press("Control+s")
-        await expect.poll(() => fs.readFile(path.join(workspace, basename), "utf8")).toBe("\uFEFFbase\nlast\nB")
+        await expect.poll(() => fs.readFile(file, "utf8")).toBe("\uFEFFbase\nlast\nB")
         await expect(frameB.locator(".tab.dirty").filter({ hasText: basename })).toHaveCount(0)
         assertFixtureBridgeOnly(first.fixture)
         assertFixtureBridgeOnly(second.fixture)
+      } finally {
+        await Promise.all([first.context.close(), second.context.close()])
+      }
+    })
+    test("rebases concurrent disjoint changes and keeps overlapping versions until confirmation", async ({
+      browser,
+      codeServer,
+    }) => {
+      const { first, second, file } = await openSharedViews(browser, codeServer)
+      try {
+        const firstLines = await openSharedFile(first.page)
+        const secondLines = await openSharedFile(second.page)
+
+        async function compete(firstText: string, secondPosition: "start" | "end", secondText: string, winner: string) {
+          holdNextEditFrom = VIEW_A
+          await insert(first.page, "start", firstText)
+          await expect.poll(() => !!pendingEdit).toBe(true)
+          await insert(second.page, secondPosition, secondText)
+          await expect.poll(() => draftText).toBe(winner)
+          const commit = pendingEdit!
+          pendingEdit = undefined
+          commit()
+        }
+
+        await compete("A", "end", "B", "base\nlast\nB")
+        await expect.poll(() => draftText).toBe("Abase\nlast\nB")
+        expect(staleReplies).toBe(1)
+        for (const editor of [firstLines, secondLines]) {
+          await expect(editor.locator(".view-line").first()).toHaveText("Abase")
+          await expect(editor.locator(".view-line").last()).toHaveText("B")
+        }
+
+        await compete("X", "start", "Y", "YAbase\nlast\nB")
+        expect(staleReplies).toBe(2)
+        const frame = first.page.frameLocator("iframe")
+        await expect(
+          frame.getByText("Shared document conflict. Use Compare Shared Document to review both versions.", {
+            exact: true,
+          }),
+        ).toBeVisible()
+        await expect(firstLines.locator(".view-line").first()).toHaveText("XAbase")
+        await expect(secondLines.locator(".view-line").first()).toHaveText("YAbase")
+        await first.page.keyboard.press("Control+s")
+        await expect(
+          frame.getByText(
+            "The shared document was not saved. Review conflicts or check the connection and try again.",
+            { exact: true },
+          ),
+        ).toBeVisible()
+        expect(savedBy).toEqual([])
+        expect(await fs.readFile(file, "utf8")).toBe("\uFEFFbase\nlast\n")
+
+        await runSharedCommand(first.page, "Compare Shared Document")
+        const diff = frame.locator(".editor-group-container.active .monaco-diff-editor")
+        await expect(diff.locator(".editor.original .view-line").first()).toHaveText("YAbase")
+        await expect(diff.locator(".editor.modified .view-line").first()).toHaveText("XAbase")
+        await runSharedCommand(first.page, "Use Shared Document Version")
+        const dialog = frame.getByRole("dialog").filter({ hasText: "Replace your unconfirmed edits" })
+        await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
+        await expect(dialog).toBeHidden()
+        await expect(diff.locator(".editor.modified .view-line").first()).toHaveText("XAbase")
+        await runSharedCommand(first.page, "Use Shared Document Version")
+        await dialog.getByRole("button", { name: "Use Shared Version", exact: true }).click()
+        await expect(diff.locator(".editor.modified .view-line").first()).toHaveText("YAbase")
+        expect(draftText).toBe("YAbase\nlast\nB")
+        expect(savedBy).toEqual([])
+      } finally {
+        await Promise.all([first.context.close(), second.context.close()])
+      }
+    })
+
+    test("short Auto Save ignores peer edits but saves after a local edit", async ({ browser, codeServer }) => {
+      const { first, second, file } = await openSharedViews(browser, codeServer, true)
+      try {
+        await openSharedFile(first.page)
+        const secondLines = await openSharedFile(second.page)
+        const frame = second.page.frameLocator("iframe")
+        await insert(first.page, "start", "A")
+        await expect(secondLines.locator(".view-line").first()).toHaveText("Abase")
+        // Observe the bridge for multiple real delay intervals after the update renders.
+        // A local change below is the positive control for the same configuration and timer.
+        await observeFor(4 * autoSaveDelay)
+        // Use an IPC list round trip after the receiving browser's timer had time to run.
+        const picker = await runSharedCommand(second.page, "Open Unsaved Shared Document")
+        await expect(picker.getByText(basename, { exact: true })).toBeVisible()
+        await second.page.keyboard.press("Escape")
+        await expect(frame.locator(".tab.dirty").filter({ hasText: basename })).toHaveCount(1)
+        expect(savedBy).toEqual([])
+        expect(await fs.readFile(file, "utf8")).toBe("\uFEFFbase\nlast\n")
+
+        await insert(second.page, "end", "B")
+        await expect.poll(() => fs.readFile(file, "utf8")).toBe("\uFEFFAbase\nlast\nB")
+        expect(savedBy).toEqual([VIEW_B])
+        await expect(frame.locator(".tab.dirty").filter({ hasText: basename })).toHaveCount(0)
       } finally {
         await Promise.all([first.context.close(), second.context.close()])
       }
