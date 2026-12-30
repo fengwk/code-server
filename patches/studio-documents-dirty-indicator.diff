@@ -1,0 +1,48 @@
+diff --git a/lib/vscode/src/vs/workbench/contrib/files/browser/editors/fileEditorInput.ts b/lib/vscode/src/vs/workbench/contrib/files/browser/editors/fileEditorInput.ts
+index 2e31a2ec3d8..48b195d8c3a 100644
+--- a/lib/vscode/src/vs/workbench/contrib/files/browser/editors/fileEditorInput.ts
++++ b/lib/vscode/src/vs/workbench/contrib/files/browser/editors/fileEditorInput.ts
+@@ -318,6 +318,10 @@ export class FileEditorInput extends AbstractTextResourceEditorInput implements
+ 	}
+ 
+ 	override isSaving(): boolean {
++		if (this.model?.sharedDocument) {
++			// A short Auto Save delay does not imply a save for a peer's edits.
++			return false;
++		}
+ 		if (this.model?.hasState(TextFileEditorModelState.SAVED) || this.model?.hasState(TextFileEditorModelState.CONFLICT) || this.model?.hasState(TextFileEditorModelState.ERROR)) {
+ 			return false; // require the model to be dirty and not in conflict or error state
+ 		}
+diff --git a/lib/vscode/src/vs/workbench/services/textfile/test/browser/studioSharedEditor.test.ts b/lib/vscode/src/vs/workbench/services/textfile/test/browser/studioSharedEditor.test.ts
+index b92ab7f466d..22cc52c867c 100644
+--- a/lib/vscode/src/vs/workbench/services/textfile/test/browser/studioSharedEditor.test.ts
++++ b/lib/vscode/src/vs/workbench/services/textfile/test/browser/studioSharedEditor.test.ts
+@@ -15,11 +15,12 @@ import { InMemoryFileSystemProvider } from '../../../../../platform/files/common
+ import { NullLogService } from '../../../../../platform/log/common/log.js';
+ import { StudioDocument, StudioDocumentsRequest } from '../../../../../platform/remote/common/studioDocuments.js';
+ import { SaveReason } from '../../../../common/editor.js';
+-import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
++import { createFileEditorInput, workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
+ import { BrowserTextFileService } from '../../browser/browserTextFileService.js';
+ import { IStudioDocumentsService } from '../../common/studioDocumentsService.js';
+ import { StudioDocumentsSession } from '../../common/studioDocumentsSession.js';
+-import { TextFileEditorModel } from '../../common/textFileEditorModel.js';
++import { ITextFileService } from '../../common/textfiles.js';
++import { IFilesConfigurationService } from '../../../filesConfiguration/common/filesConfigurationService.js';
+ 
+ suite('Studio shared file editor', () => {
+ 	const disposables = ensureNoDisposablesAreLeakedInTestSuite();
+@@ -51,9 +52,11 @@ suite('Studio shared file editor', () => {
+ 			}
+ 		}));
+ 		instantiation.stub(IStudioDocumentsService, { _serviceBrand: undefined, open: uri => session.open(uri.path), list: async () => [resource] });
+-		const model = disposables.add(instantiation.createInstance(TextFileEditorModel, resource, undefined, undefined));
+-		await model.resolve();
++		const model = disposables.add(await instantiation.get(ITextFileService).files.resolve(resource));
+ 		assert(model.isResolved() && model.sharedDocument);
++		const input = disposables.add(createFileEditorInput(instantiation, resource));
++		instantiation.get(IFilesConfigurationService).hasShortAutoSaveDelay = () => true;
++		assert.deepStrictEqual([input.isDirty(), input.isSaving()], [true, false]);
+ 		const text = model.textEditorModel;
+ 		assert.deepStrictEqual([text.getLinesContent(), model.isDirty(), model.isModified(), shouldSynchronizeModel(text), model.getEncoding()], [['a', 'b', 'c'], true, false, false, 'utf8bom']);
+ 		assert.strictEqual(await model.save({ reason: SaveReason.AUTO }), false);
