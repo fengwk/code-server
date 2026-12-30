@@ -13,7 +13,15 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
 
 describe("managed release", () => {
   const workflow = fs.readFileSync(path.join(root, ".github/workflows/managed-release.yml"), "utf8")
-  type Step = { name?: string; id?: string; if?: string; run?: string; uses?: string; with?: Record<string, unknown> }
+  type Step = {
+    name?: string
+    id?: string
+    if?: string
+    run?: string
+    uses?: string
+    with?: Record<string, unknown>
+    "working-directory"?: string
+  }
   type Job = { if: string; needs?: unknown; "runs-on": string; permissions?: Record<string, string>; steps: Step[] }
   const config = yaml.load(workflow) as {
     on: {
@@ -268,6 +276,60 @@ describe("managed release", () => {
     assert.ok(workflow.includes("assert.equal(stats.passes, stats.tests)"))
     assert.ok(workflow.includes("assert.equal(stats.failures, 0)"))
     assert.ok(workflow.includes("assert.equal(stats.pending, 0)"))
+  })
+
+  it("gates compile on the credential and built shared-document regressions without skips", () => {
+    const credential = step(compile, "Run the shared-document credential test")
+    const build = step(compile, "Compile VS Code once")
+    const documents = step(compile, "Run the shared-document node suites")
+    const workspace = step(compile, "Run the workspace snapshot browser suite")
+    const editor = step(compile, "Run the shared-document browser suite")
+    const ordered = [credential, build, documents, workspace, editor]
+    assert.ok(
+      ordered.every((entry, index) => index === 0 || compile.steps.indexOf(entry) > compile.steps.indexOf(ordered[index - 1])),
+    )
+    for (const gate of [credential, documents, editor]) {
+      assert.equal(gate.if, undefined)
+      assert.equal(Object.hasOwn(gate, "continue-on-error"), false)
+      assert.match(gate.run!, /^set -euo pipefail$/m)
+    }
+
+    assert.match(
+      credential.run!,
+      /node --test --test-reporter=tap test\/release-contract\/studio-documents-credential\.test\.mjs \| tee/,
+    )
+    assert.ok(credential.run!.includes("grep -Eq '^# pass [1-9][0-9]*$'"))
+    assert.ok(credential.run!.includes("grep -Fxq '# skipped 0'"))
+    assert.ok(credential.run!.includes("grep -Fxq '# todo 0'"))
+
+    for (const gate of [documents, editor]) {
+      assert.equal(gate["working-directory"], "lib/vscode")
+    }
+    assert.match(documents.run!, /node test\/unit\/node\/index\.ts --build --run "\$file" --timeout 30000 \| tee/)
+    assert.deepEqual(documents.run!.match(/^\d+ out-build\/.*\.test\.js$/gm), [
+      "2 out-build/vs/server/test/node/studioDocumentsChannel.test.js",
+      "6 out-build/vs/workbench/services/textfile/test/common/studioDocumentReplica.test.js",
+      "4 out-build/vs/workbench/services/textfile/test/common/studioDocumentsSession.test.js",
+      "3 out-build/vs/workbench/services/textfile/test/common/studioDocumentsService.test.js",
+    ])
+    assert.ok(documents.run!.includes('"$passed" -lt "$minimum"'))
+    assert.ok(documents.run!.includes("grep -Eq '^[[:space:]]*[0-9]+ pending'"))
+    assert.match(documents.run!, /exit 1/)
+
+    assert.ok(editor.run!.includes("pnpm run test-browser-no-install --build --browser chromium"))
+    assert.ok(
+      editor.run!.includes("--run out-build/vs/workbench/services/textfile/test/browser/studioSharedEditor.test.js"),
+    )
+    assert.ok(editor.run!.includes("--reporter full-json-stream | tee"))
+    for (const check of [
+      "assert.ok(line,",
+      "assert.ok(stats.tests >= 1,",
+      "assert.equal(stats.passes, stats.tests)",
+      "assert.equal(stats.failures, 0)",
+      "assert.equal(stats.pending, 0)",
+    ]) {
+      assert.ok(editor.run!.includes(check), check)
+    }
   })
 
   // The real-child regression runs on every native build; Linux AMD64 also

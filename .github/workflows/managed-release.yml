@@ -113,6 +113,15 @@ jobs:
           node --test test/release-contract/managed-release-api.test.mjs
           node --experimental-transform-types --test test/release-contract/studio-socket.test.mjs test/release-contract/managed-startup-theme.test.mjs
 
+      - name: Run the shared-document credential test
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/studio-documents-credential-tests.log"
+          node --test --test-reporter=tap test/release-contract/studio-documents-credential.test.mjs | tee "$log"
+          grep -Eq '^# pass [1-9][0-9]*$' "$log"
+          grep -Fxq '# skipped 0' "$log"
+          grep -Fxq '# todo 0' "$log"
+
       - name: Compile VS Code once
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -138,6 +147,26 @@ jobs:
         working-directory: lib/vscode
         run: node test/unit/node/index.ts --build --run out-build/vs/server/test/node/managedViews.test.ts --timeout 30000
 
+      - name: Run the shared-document node suites
+        working-directory: lib/vscode
+        run: |
+          set -euo pipefail
+          # Each minimum includes the runner's own unexpected-error test.
+          while read -r minimum file; do
+            log="$RUNNER_TEMP/$(basename "$file").log"
+            FORCE_COLOR=0 node test/unit/node/index.ts --build --run "$file" --timeout 30000 | tee "$log"
+            passed=$(sed -nE 's/^[[:space:]]*([0-9]+) passing .*/\1/p' "$log")
+            if [[ ! "$passed" =~ ^[0-9]+$ || "$passed" -lt "$minimum" ]] || grep -Eq '^[[:space:]]*[0-9]+ pending' "$log"; then
+              echo "Missing or skipped shared-document tests in $file" >&2
+              exit 1
+            fi
+          done <<'SUITES'
+          2 out-build/vs/server/test/node/studioDocumentsChannel.test.js
+          6 out-build/vs/workbench/services/textfile/test/common/studioDocumentReplica.test.js
+          4 out-build/vs/workbench/services/textfile/test/common/studioDocumentsSession.test.js
+          3 out-build/vs/workbench/services/textfile/test/common/studioDocumentsService.test.js
+          SUITES
+
       - name: Run the workspace snapshot browser suite
         working-directory: lib/vscode
         run: |
@@ -158,6 +187,25 @@ jobs:
             assert.equal(stats.failures, 0);
             assert.equal(stats.pending, 0);
           ' "$RUNNER_TEMP/workspace-snapshot-tests.log"
+
+      - name: Run the shared-document browser suite
+        working-directory: lib/vscode
+        run: |
+          set -euo pipefail
+          pnpm run test-browser-no-install --build --browser chromium \
+            --run out-build/vs/workbench/services/textfile/test/browser/studioSharedEditor.test.js \
+            --reporter full-json-stream | tee "$RUNNER_TEMP/studio-shared-editor-tests.log"
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import fs from "node:fs";
+            const line = fs.readFileSync(process.argv[1], "utf8").split("\n").findLast(line => line.startsWith("[\"end\","));
+            assert.ok(line, "shared-document browser test results are missing");
+            const [, stats] = JSON.parse(line);
+            assert.ok(stats.tests >= 1, "the shared file editor regression must run");
+            assert.equal(stats.passes, stats.tests);
+            assert.equal(stats.failures, 0);
+            assert.equal(stats.pending, 0);
+          ' "$RUNNER_TEMP/studio-shared-editor-tests.log"
 
   package:
     name: ${{ matrix.asset }}
