@@ -1,5 +1,6 @@
 import { randomBytes } from "crypto"
-import { promises as fs } from "fs"
+import { promises as fs, writeFileSync } from "fs"
+import { once } from "events"
 import * as http from "http"
 import { createProxyServer } from "http-proxy"
 import { AddressInfo, Socket, createConnection } from "net"
@@ -749,6 +750,173 @@ test.describe("managed views", () => {
       await waitForPidExit(pid)
     }
     expect(staticErrors).toEqual([])
+  })
+
+  test.describe("shared documents", () => {
+    const basename = "shared-draft.txt"
+    const bearer = "fixture-only-document-bearer"
+    let editReceived = false
+
+    test.use({
+      // eslint-disable-next-line no-empty-pattern
+      codeServer: async ({}, use, testInfo) => {
+        const project = testInfo.outputPath("workspace")
+        await fs.mkdir(project, { recursive: true })
+        const file = path.join(project, basename)
+        await fs.writeFile(file, "\uFEFFbase\nlast\n")
+        let document = { path: file, revision: "1", text: "base\nlast\n", dirty: false, conflict: false }
+        const bridge = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+        await once(bridge, "listening")
+        const opened = new Set<WebSocket>()
+        editReceived = false
+        bridge.on("connection", (socket, req) => {
+          const url = new URL(req.url!, "http://127.0.0.1")
+          expect(req.headers.authorization === `Bearer ${bearer}`).toBe(true)
+          expect(url.pathname).toBe("/bridge/documents")
+          expect([VIEW_A, VIEW_B]).toContain(url.searchParams.get("viewId"))
+          expect(url.searchParams.get("bindingEpoch")).toBe("1")
+          socket.on("close", () => opened.delete(socket))
+          socket.on("message", (raw, binary) => {
+            expect(binary).toBe(false)
+            const { id, op, revision, text, edits, path: pathname } = JSON.parse(raw.toString())
+            const send = (fields: object) => socket.send(JSON.stringify({ id, ok: true, ...fields }))
+            if (op === "list") {
+              send({ paths: document.dirty ? [file] : [] })
+              return
+            }
+            if (pathname !== file) {
+              socket.send(JSON.stringify({ id, ok: false, code: "UNSUPPORTED" }))
+              return
+            }
+            if (op === "open") {
+              opened.add(socket)
+              send({ document })
+              return
+            }
+            expect(opened.has(socket)).toBe(true)
+            if (op === "close") {
+              opened.delete(socket)
+              send({})
+              return
+            }
+            if (revision !== document.revision) {
+              socket.send(JSON.stringify({ id, ok: false, code: "STALE", document }))
+              return
+            }
+            expect(["edit", "save"]).toContain(op)
+            if (op === "edit") {
+              let offset = 0
+              let applied = ""
+              for (const edit of edits) {
+                expect(offset).toBeLessThanOrEqual(edit.start)
+                expect(edit.start).toBeLessThanOrEqual(edit.end)
+                expect(edit.end).toBeLessThanOrEqual(document.text.length)
+                applied += document.text.slice(offset, edit.start) + edit.text
+                offset = edit.end
+              }
+              expect(applied + document.text.slice(offset)).toBe(text)
+            } else {
+              expect(document.dirty).toBe(true)
+              writeFileSync(file, "\uFEFF" + document.text)
+            }
+            document = {
+              ...document,
+              text: op === "edit" ? text : document.text,
+              revision: String(Number(revision) + 1),
+              dirty: op === "edit",
+            }
+            send({ document })
+            if (op === "edit") {
+              editReceived = true
+            }
+            for (const peer of opened) {
+              if (peer !== socket && peer.readyState === WebSocket.OPEN) {
+                peer.send(JSON.stringify({ op: "change", document, baseRevision: revision, edits }))
+              }
+            }
+          })
+        })
+        try {
+          const port = (bridge.address() as AddressInfo).port
+          await use(
+            new CodeServer(
+              testInfo.title,
+              ["--disable-workspace-trust"],
+              {
+                KK_STUDIO_IDE_MANAGEMENT_TOKEN: TOKEN,
+                KK_STUDIO_IDE_BRIDGE_URL: `http://127.0.0.1:${port}`,
+                KK_STUDIO_IDE_BRIDGE_DOCUMENTS_TOKEN: bearer,
+              },
+              project,
+            ),
+          )
+        } finally {
+          for (const socket of bridge.clients) {
+            socket.terminate()
+          }
+          await new Promise<void>((resolve) => bridge.close(() => resolve()))
+        }
+      },
+    })
+
+    test("shares unsaved text and preserves peer edits across native undo and save", async ({
+      browser,
+      codeServer,
+    }) => {
+      const address = await codeServer.address()
+      const workspace = await codeServer.workspaceDir
+      const firstWorkspace = path.join(workspace, "first.code-workspace")
+      const secondWorkspace = path.join(workspace, "second.code-workspace")
+      const configuration = JSON.stringify({ folders: [{ path: workspace }] })
+      await Promise.all([fs.writeFile(firstWorkspace, configuration), fs.writeFile(secondWorkspace, configuration)])
+      await register(address, VIEW_A, "1", firstWorkspace)
+      await register(address, VIEW_B, "1", secondWorkspace)
+      const first = await openView(browser, address, VIEW_A, "1", firstWorkspace)
+      const second = await openView(browser, address, VIEW_B, "1", secondWorkspace)
+      const frameA = first.page.frameLocator("iframe")
+      const frameB = second.page.frameLocator("iframe")
+      const lines = ".editor-group-container.active .editor-instance .view-lines:visible"
+      try {
+        await frameA.locator(".explorer-folders-view").getByText(basename, { exact: true }).dblclick({ timeout: 30000 })
+        const firstLines = frameA.locator(lines)
+        await firstLines.click()
+        await first.page.keyboard.press("Control+Home")
+        await first.page.keyboard.insertText("A-")
+        await expect(firstLines).toContainText("A-base")
+        await expect(frameA.locator(".tab.dirty").filter({ hasText: basename })).toHaveCount(1)
+        expect(await fs.readFile(path.join(workspace, basename), "utf8")).toBe("\uFEFFbase\nlast\n")
+
+        await expect.poll(() => editReceived).toBe(true)
+        await openCommandPalette(second.page)
+        const picker = frameB.locator(".quick-input-widget")
+        await picker.locator("input").fill(">File: Open Unsaved Shared Document")
+        await picker
+          .locator("a")
+          .filter({ hasText: /Open Unsaved Shared Document/ })
+          .click()
+        await picker.getByText(basename, { exact: true }).click()
+        const secondLines = frameB.locator(lines)
+        await expect(secondLines).toContainText("A-base")
+        await expect(frameB.locator(".tab.dirty").filter({ hasText: basename })).toHaveCount(1)
+        await secondLines.click()
+        await second.page.keyboard.press("Control+End")
+        await second.page.keyboard.type("B")
+        await expect(firstLines).toContainText("B")
+
+        await firstLines.click()
+        await first.page.keyboard.press("Control+z")
+        await expect(secondLines).toContainText("base")
+        await expect(secondLines).not.toContainText("A-base")
+        await expect(secondLines).toContainText("B")
+        await first.page.keyboard.press("Control+s")
+        await expect.poll(() => fs.readFile(path.join(workspace, basename), "utf8")).toBe("\uFEFFbase\nlast\nB")
+        await expect(frameB.locator(".tab.dirty").filter({ hasText: basename })).toHaveCount(0)
+        assertFixtureBridgeOnly(first.fixture)
+        assertFixtureBridgeOnly(second.fixture)
+      } finally {
+        await Promise.all([first.context.close(), second.context.close()])
+      }
+    })
   })
 
   test("a background welcome editor does not steal focus from the other managed view", async ({
