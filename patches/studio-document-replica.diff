@@ -1,0 +1,305 @@
+diff --git a/lib/vscode/src/vs/workbench/services/textfile/common/studioDocumentReplica.ts b/lib/vscode/src/vs/workbench/services/textfile/common/studioDocumentReplica.ts
+new file mode 100644
+index 00000000000..72fa9d71f4f
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/services/textfile/common/studioDocumentReplica.ts
+@@ -0,0 +1,220 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { stringDiff } from '../../../../base/common/diff/diff.js';
++import { isHighSurrogate, isLowSurrogate } from '../../../../base/common/strings.js';
++import { StringEdit, StringReplacement } from '../../../../editor/common/core/edits/stringEdit.js';
++import { OffsetRange } from '../../../../editor/common/core/ranges/offsetRange.js';
++import { StudioDocument, StudioDocumentEdit, StudioDocumentsChange, StudioDocumentsOperation, StudioDocumentsReply } from '../../../../platform/remote/common/studioDocuments.js';
++
++export function studioDocumentDiff(before: string, after: string): StringEdit {
++	return before === after ? StringEdit.empty : StringEdit.create(stringDiff(before, after, false).map(change => new StringReplacement(
++		OffsetRange.ofStartAndLength(change.originalStart, change.originalLength),
++		after.slice(change.modifiedStart, change.modifiedStart + change.modifiedLength)
++	)));
++}
++
++function splitsSurrogate(text: string, offset: number): boolean {
++	return offset > 0 && offset < text.length && isHighSurrogate(text.charCodeAt(offset - 1)) && isLowSurrogate(text.charCodeAt(offset));
++}
++
++function checkedEdit(before: string, after: string, edits: readonly StudioDocumentEdit[] | undefined): StringEdit | undefined {
++	if (!edits) {
++		return studioDocumentDiff(before, after);
++	}
++	const replacements: StringReplacement[] = [];
++	let previousEnd = 0;
++	for (const { start, end, text } of edits) {
++		if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < previousEnd || end < start || end > before.length || splitsSurrogate(before, start) || splitsSurrogate(before, end)) {
++			return undefined;
++		}
++		replacements.push(new StringReplacement(new OffsetRange(start, end), text));
++		previousEnd = end;
++	}
++	const edit = StringEdit.create(replacements);
++	return edit.apply(before) === after ? edit : undefined;
++}
++
++/** Rebases each inverse on the precise text where it would be applied. Older edits behind an overlap are no longer safe. */
++function transformHistory(history: StringEdit[], remote: StringEdit): void {
++	for (let i = history.length - 1; i >= 0; i--) {
++		const transformed = history[i].tryRebase(remote);
++		const nextRemote = remote.tryRebase(history[i]);
++		if (!transformed || !nextRemote) {
++			history.splice(0, i + 1);
++			return;
++		}
++		history[i] = transformed;
++		remote = nextRemote;
++	}
++}
++
++/** Holds an acknowledged Daemon version, one edit in flight and a composed unsent tail. Never writes to disk. */
++export class StudioDocumentReplica {
++	private pending = StringEdit.empty;
++	private flight: { readonly edit: StringEdit; readonly text: string } | undefined;
++	private readonly queued: StudioDocumentsChange[] = [];
++	private readonly undoStack: StringEdit[] = [];
++	private readonly redoStack: StringEdit[] = [];
++	private _conflictingDocument: StudioDocument | undefined;
++	private _blocked = false;
++	private _text: string;
++
++	constructor(private _document: StudioDocument) {
++		this._text = _document.text;
++	}
++
++	get document(): StudioDocument { return this._document; }
++	get text(): string { return this._text; }
++	get dirty(): boolean { return this.document.dirty || !!this.flight || this.text !== this.document.text; }
++	get conflictingDocument(): StudioDocument | undefined { return this._conflictingDocument; }
++	get blocked(): boolean { return this._blocked || !!this._conflictingDocument; }
++	get canUndo(): boolean { return this.undoStack.length > 0; }
++	get canRedo(): boolean { return this.redoStack.length > 0; }
++
++	local(edit: StringEdit): void {
++		if (edit.isEmpty() || edit.isNeutralOn(this.text)) {
++			return;
++		}
++		this.undoStack.push(edit.inverse(this.text));
++		this.redoStack.length = 0;
++		this.applyLocal(edit);
++	}
++
++	undo(): StringEdit | undefined { return this.applyHistory(this.undoStack, this.redoStack); }
++	redo(): StringEdit | undefined { return this.applyHistory(this.redoStack, this.undoStack); }
++
++	private applyHistory(from: StringEdit[], to: StringEdit[]): StringEdit | undefined {
++		const edit = from.pop();
++		if (edit) {
++			to.push(edit.inverse(this.text));
++			this.applyLocal(edit);
++		}
++		return edit;
++	}
++
++	private applyLocal(edit: StringEdit): void {
++		this.pending = this.pending.compose(edit);
++		this._text = edit.apply(this.text);
++		if (this.text === (this.flight?.text ?? this.document.text)) {
++			this.pending = StringEdit.empty;
++		}
++	}
++
++	beginEdit(): (StudioDocumentsOperation & { op: 'edit' }) | undefined {
++		if (this.flight || this.blocked || this.text === this.document.text) {
++			return undefined;
++		}
++		const edit = this.pending;
++		this.flight = { edit, text: this.text };
++		this.pending = StringEdit.empty;
++		return { op: 'edit', path: this.document.path, revision: this.document.revision, text: this.text, edits: edit.replacements.map(replacement => ({
++			start: replacement.replaceRange.start, end: replacement.replaceRange.endExclusive, text: replacement.newText
++		})) };
++	}
++
++	finishEdit(reply: StudioDocumentsReply): StringEdit {
++		const flight = this.flight;
++		if (!flight) {
++			return StringEdit.empty;
++		}
++		this.flight = undefined;
++		if (reply.ok && reply.document?.path === this.document.path && reply.document.text === flight.text && newer(reply.document, this.document)) {
++			this._document = reply.document;
++		} else {
++			this.pending = flight.edit.compose(this.pending);
++			this._blocked = true;
++		}
++		const previous = this.document.revision;
++		let visible = StringEdit.empty;
++		for (const change of this.queued.splice(0)) {
++			const edit = this.receive(change);
++			if (edit) {
++				visible = visible.compose(edit);
++			}
++		}
++		if (!reply.ok && reply.code === 'STALE' && reply.document && reply.document.path === this.document.path) {
++			if (newer(reply.document, this.document)) {
++				const edit = this.receiveSnapshot(reply.document);
++				if (edit) {
++					visible = visible.compose(edit);
++				}
++			} else if (this.document.revision !== previous) {
++				// At least one verified change advanced our base; retry only the rebased text.
++				this._blocked = false;
++			}
++		}
++		return visible;
++	}
++
++	/** Returns an edit on the visible text, if the notification can be applied without losing local work. */
++	receive(change: StudioDocumentsChange): StringEdit | undefined {
++		const next = change.document;
++		if (next.path !== this.document.path || !newer(next, this._conflictingDocument ?? this.document)) {
++			return undefined;
++		}
++		if (this.flight) {
++			// Keep memory bounded. Missing the chain must result in an explicit conflict, not a guess.
++			if (this.queued.length === 16) {
++				this.queued.length = 0;
++			}
++			this.queued.push(change);
++			return undefined;
++		}
++		if (this._conflictingDocument || change.baseRevision !== this.document.revision) {
++			return this.receiveSnapshot(next);
++		}
++		const remote = checkedEdit(this.document.text, next.text, change.edits);
++		const local = this.text === this.document.text ? StringEdit.empty : this.pending;
++		const transformed = remote && local.tryRebase(remote);
++		const visible = remote?.tryRebase(local);
++		if (!transformed || !visible || visible.apply(this.text) !== transformed.apply(next.text)) {
++			this._conflictingDocument = next;
++			return undefined;
++		}
++		this.pending = transformed;
++		this._document = next;
++		this._text = visible.apply(this.text);
++		transformHistory(this.undoStack, visible);
++		transformHistory(this.redoStack, visible);
++		return visible;
++	}
++
++	/** Reopen/STALE snapshots do not prove a change chain for concurrent local edits. Never replay an uncertain mutation over a different revision. */
++	receiveSnapshot(next: StudioDocument): StringEdit | undefined {
++		if (this.flight || next.path !== this.document.path || (next.revision !== this.document.revision && !newer(next, this.document))) {
++			return undefined;
++		}
++		if (this._conflictingDocument || (this.text !== this.document.text && next.revision !== this.document.revision && next.text !== this.text)) {
++			if (!this._conflictingDocument || newer(next, this._conflictingDocument)) {
++				this._conflictingDocument = next;
++			}
++			return undefined;
++		}
++		if (next.revision === this.document.revision) {
++			if (next.text !== this.document.text) {
++				this._conflictingDocument = next;
++			} else {
++				this._document = next;
++				this._blocked = false;
++			}
++			return undefined;
++		}
++		const visible = studioDocumentDiff(this.text, next.text);
++		if (this.text !== this.document.text || !visible.isEmpty()) {
++			// Without the intervening edits there is no proof that old undo operations are still local.
++			this.undoStack.length = this.redoStack.length = 0;
++		}
++		this.pending = StringEdit.empty;
++		this._document = next;
++		this._text = next.text;
++		this._blocked = false;
++		return visible;
++	}
++}
++
++function newer(next: StudioDocument, previous: StudioDocument): boolean {
++	return /^[1-9]\d*$/.test(next.revision) && (next.revision.length > previous.revision.length || (next.revision.length === previous.revision.length && next.revision > previous.revision));
++}
+diff --git a/lib/vscode/src/vs/workbench/services/textfile/test/common/studioDocumentReplica.test.ts b/lib/vscode/src/vs/workbench/services/textfile/test/common/studioDocumentReplica.test.ts
+new file mode 100644
+index 00000000000..5950128205d
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/services/textfile/test/common/studioDocumentReplica.test.ts
+@@ -0,0 +1,73 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import assert from 'assert';
++import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
++import { StringEdit } from '../../../../../editor/common/core/edits/stringEdit.js';
++import { OffsetRange } from '../../../../../editor/common/core/ranges/offsetRange.js';
++import { StudioDocument } from '../../../../../platform/remote/common/studioDocuments.js';
++import { StudioDocumentReplica } from '../../common/studioDocumentReplica.js';
++
++const path = '/test.txt';
++function snapshot(revision: string, text: string, dirty = true): StudioDocument {
++	return { path, revision, text, dirty, conflict: false };
++}
++
++suite('Studio document replica', () => {
++	ensureNoDisposablesAreLeakedInTestSuite();
++
++	test('composes local tail and rebases after a buffered competing commit and stale acknowledgement', () => {
++		const replica = new StudioDocumentReplica(snapshot('10', 'a😀z', false));
++		replica.local(StringEdit.insert(1, 'b'));
++		assert.strictEqual(replica.beginEdit()?.text, 'ab😀z');
++		replica.local(StringEdit.insert(2, 'c'));
++		assert.strictEqual(replica.beginEdit(), undefined);
++		const document = snapshot('13', 'a😀z!');
++		replica.receive({ op: 'change', document, baseRevision: '10', edits: [{ start: 4, end: 4, text: '!' }] });
++		const merged = replica.finishEdit({ id: 'first', ok: false, code: 'STALE', document });
++		assert.deepStrictEqual([merged.apply('abc😀z'), replica.beginEdit()], ['abc😀z!', {
++			op: 'edit', path, revision: '13', text: 'abc😀z!', edits: [{ start: 1, end: 1, text: 'bc' }]
++		}]);
++	});
++
++	test('undo and redo only invert local edits after remote commits, including while redo is available', () => {
++		const replica = new StudioDocumentReplica(snapshot('1', 'abcd', false));
++		replica.local(StringEdit.replace(new OffsetRange(1, 2), 'BBB'));
++		replica.beginEdit();
++		replica.finishEdit({ id: 'edit', ok: true, document: snapshot('2', 'aBBBcd') });
++		replica.receive({ op: 'change', document: snapshot('3', '…aBBBcd'), baseRevision: '2', edits: [{ start: 0, end: 0, text: '…' }] });
++		assert.strictEqual(replica.undo()?.apply('…aBBBcd'), '…abcd');
++		replica.receive({ op: 'change', document: snapshot('5', '…aBBBc?'), baseRevision: '3' });
++		assert.strictEqual(replica.redo()?.apply('…abc?'), '…aBBBc?');
++	});
++
++	test('retains local and shared versions on overlap or on a mismatched base', () => {
++		for (const baseRevision of ['1', '2']) {
++			const replica = new StudioDocumentReplica(snapshot('1', 'hello', false));
++			replica.local(StringEdit.replace(new OffsetRange(1, 3), 'local'));
++			const shared = snapshot('3', 'hREMOTElo');
++			replica.receive({ op: 'change', baseRevision, document: shared, edits: [{ start: 1, end: 3, text: 'REMOTE' }] });
++			assert.deepStrictEqual([replica.text, replica.conflictingDocument, replica.beginEdit()], ['hlocallo', shared, undefined]);
++		}
++	});
++
++	test('does not replay an uncertain edit; an exact reopened revision can release the block', () => {
++		const original = snapshot('1', 'clean', false);
++		const replica = new StudioDocumentReplica(original);
++		replica.local(StringEdit.insert(5, '!'));
++		replica.beginEdit();
++		replica.finishEdit({ id: 'edit', ok: false, code: 'UNCERTAIN' });
++		assert.deepStrictEqual([replica.dirty, replica.beginEdit()], [true, undefined]);
++		replica.receiveSnapshot(original);
++		assert.strictEqual(replica.beginEdit()?.revision, '1');
++	});
++
++	test('rejects a wire edit splitting a UTF-16 surrogate even when the resulting text matches', () => {
++		const replica = new StudioDocumentReplica(snapshot('1', '😀', false));
++		const shared = snapshot('2', '😃');
++		assert.strictEqual(replica.receive({ op: 'change', document: shared, baseRevision: '1', edits: [{ start: 1, end: 2, text: '\ude03' }] }), undefined);
++		assert.deepStrictEqual([replica.text, replica.conflictingDocument], ['😀', shared]);
++	});
++});
