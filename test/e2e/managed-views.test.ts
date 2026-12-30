@@ -634,14 +634,29 @@ async function createTerminal(page: Page): Promise<void> {
   })
 }
 
-async function focusRestoredTerminal(page: Page): Promise<void> {
+async function focusRestoredTerminal(page: Page, terminal?: { id: number; pid: number }): Promise<void> {
   await openCommandPalette(page)
   await page.frameLocator("iframe").locator(".quick-input-widget input").waitFor({ state: "visible", timeout: 30000 })
   await page.keyboard.type("Terminal: Focus Terminal", { delay: 20 })
   await page.keyboard.press("Enter")
+  // A focused xterm can precede remote PTY replay, during which RemotePty drops input.
+  // The global didReplay mark does not wait for remote terminals.
+  const xterms = page.frameLocator("iframe").locator(".xterm")
+  const marks = terminal
+    ? [
+        `code/terminal/didRecreateTerminal/${terminal.id}-${terminal.pid}`,
+        `code/terminal/didHandleReplay/${terminal.id}`,
+      ]
+    : []
   await expect
-    .poll(() => page.frameLocator("iframe").locator(".xterm").count(), { timeout: 30000 })
-    .toBeGreaterThanOrEqual(1)
+    .poll(
+      () =>
+        xterms.evaluateAll((terms, required) => {
+          return terms.length >= 1 && required.every((name) => performance.getEntriesByName(name, "mark").length > 0)
+        }, marks),
+      { timeout: 30000 },
+    )
+    .toBe(true)
 }
 
 function pidAlive(pid: number): boolean {
@@ -1546,7 +1561,9 @@ test.describe("managed views", () => {
     const { context, page } = await openView(browser, address, VIEW_A, "1", workspace)
     let epoch = "1"
     const runInTerminal = async (command: string) => {
-      await page.frameLocator("iframe").locator("textarea.xterm-helper-textarea").focus()
+      const input = page.frameLocator("iframe").locator("textarea.xterm-helper-textarea")
+      await input.focus()
+      await expect(input).toBeFocused()
       await page.keyboard.insertText(command)
       await page.keyboard.press("Enter")
     }
@@ -1565,7 +1582,9 @@ test.describe("managed views", () => {
       await setViewFrame(page, `${address}/__kk/ide/view/${VIEW_A}/${epoch}/`)
       await workbench(page).waitFor({ state: "visible", timeout: 120000 })
       expect(pidAlive(pid)).toBe(true)
-      await focusRestoredTerminal(page)
+      const { terminals } = (await inspect(address, VIEW_A, epoch)).resources
+      expect(terminals).toEqual([expect.objectContaining({ id: expect.any(Number), pid })])
+      await focusRestoredTerminal(page, { id: terminals[0].id, pid })
       await runInTerminal(`cd ${JSON.stringify(root)}; printf '%s:%s' "$$" "$KK_TERMINAL_MARKER" > after.pid`)
       await expect.poll(() => readMarker("after.pid")).toMatch(/^\d+:/)
       expect(await readMarker("after.pid")).toBe(`${pid}:retained`)
